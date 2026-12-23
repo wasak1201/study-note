@@ -1,0 +1,453 @@
+{
+  "schema_version": "1.0.0",
+  "manifest": {
+    "pack_id": "sample-validation-pack",
+    "pack_version": "0.1.0",
+    "title": "[가상 테스트 샘플] 3개 자격증 스키마·검증기 동작 확인용 3문항",
+    "min_app_version": "1.0.0",
+    "created_at": "2026-12-23T21:45:00+09:00",
+    "is_sample": true,
+    "description": "실제 학습용이 아닌 스키마 및 validate_bank.py 검증 테스트 전용 가상 더미 데이터"
+  },
+  "units": [
+    {
+      "unit_id": "kh_joseon_early",
+      "exam_id": "kh-advanced",
+      "title": "조선 전기 (가상 샘플 단원)",
+      "order": 1,
+      "parent_unit_id": null
+    },
+    {
+      "unit_id": "kbs_orthography",
+      "exam_id": "kbs-korean",
+      "title": "어법·규범 (가상 샘플 단원)",
+      "order": 1,
+      "parent_unit_id": null
+    },
+    {
+      "unit_id": "gas_calc_basic",
+      "exam_id": "gas-practical",
+      "title": "가스 특성·계산 (가상 샘플 단원)",
+      "order": 1,
+      "parent_unit_id": null
+    }
+  ],
+  "passages": [
+    {
+      "passage_id": "P-K-0001",
+      "exam_id": "kbs-korean",
+      "title": "[가상 샘플 공통 지문] 공공 안내문 다듬기",
+      "content": "(가) 회의 자료는 내일 오전까지 제출하여 주시기 바랍니다. (나) 며칠 전 공지한 일정은 변동 없이 진행됩니다.",
+      "media": [],
+      "math_blocks": [],
+      "rights_status": "own_work",
+      "rights_note": "테스트용 자체 작성 가상 지문"
+    }
+  ],
+  "questions": [
+    {
+      "id": "SH-000001",
+      "revision": 1,
+      "replaces_id": null,
+      "exam_id": "kh-advanced",
+      "unit_id": "kh_joseon_early",
+      "learning_objective": "조선 전기 훈민정음 창제와 반포 시기의 핵심 사실을 구분한다 (가상 샘플)",
+      "similarity_group_id": "SIM-KH-SAMPLE-001",
+      "question_type": "mcq",
+      "difficulty": 1,
+      "source_type": "original_theory",
+      "status": "verified",
+      "passage_id": null,
+      "set_order": null,
+      "stem": "[가상 샘플] 다음 설명에 해당하는 조선 시대 국왕의 업적으로 옳은 것은?",
+      "stimulus_box": "집현전을 설치하여 학문 연구를 장려하고, 백성이 쉽게 익혀 날마다 쓸 수 있도록 새로운 문자를 창제·반포하였다.",
+      "choices": [
+        { "id": "A", "text": "경국대전을 완성하여 반포하였다." },
+        { "id": "B", "text": "훈민정음을 창제하고 반포하였다." },
+        { "id": "C", "text": "대동법을 경기도에 처음 실시하였다." },
+        { "id": "D", "text": "수원 화성을 축조하고 규장각을 육성하였다." },
+        { "id": "E", "text": "호패법을 처음 시행하고 사병을 혁파하였다." }
+      ],
+      "media": [],
+      "math_blocks": [],
+      "calculation_spec": null,
+      "sub_questions": [],
+      "answer": {
+        "grading_mode": "auto_mcq",
+        "correct_choice_id": "B",
+        "model_answer": null,
+        "required_keywords": [],
+        "accepted_aliases": [],
+        "numeric_value": null,
+        "unit": null
+      },
+      "explanation": {
+        "core": "집현전 설치와 새로운 문자 창제는 조선 세종 대의 대표적 업적으로, 정답은 B(훈민정음 창제·반포)이다.",
+        "choice_notes": {
+          "A": "경국대전 완성·반포는 성종 대의 업적이다.",
+          "B": "정답. 세종은 1443년 훈민정음을 창제하고 1446년 반포하였다.",
+          "C": "경기도 대동법 최초 실시는 광해군 대의 일이다.",
+          "D": "수원 화성 축조와 규장각 육성은 정조 대의 업적이다.",
+          "E": "사병 혁파와 호패법 최초 시행은 태종 대의 정책이다."
+        },
+        "steps_latex": [],
+        "detail": "본 문항은 객관식·사료 박스·선택지별 해설 구조를 검증하기 위한 가상 테스트 샘플이다.",
+        "pitfalls": "태종(사병 혁파·호패법), 세종(훈민정음·집현전), 성종(경국대전 완성)을 혼동하지 않도록 구분한다.",
+        "memory_tip": "집현전 + 훈민정음 = 세종",
+        "comparison_table": {
+          "headers": ["국왕", "핵심 업적"],
+          "rows": [
+            ["태종", "사병 혁파, 호패법"],
+            ["세종", "집현전, 훈민정음"],
+            ["성종", "경국대전 완성"]
+          ]
+        },
+        "concept_ids": ["KH-CONCEPT-SEJONG-SAMPLE"],
+        "related_ids": []
+      },
+      "references": [
+        {
+          "ref_id": "REF-SAMPLE-KH-01",
+          "org": "국사편찬위원회 (우리역사넷)",
+          "doc_title": "[가상 샘플 참조] 조선 전기 정치와 문화 - 세종 대 훈민정음",
+          "url_or_biblio": "https://contents.history.go.kr/front/about/use.do",
+          "section_or_page": "샘플 테스트 항목 (실제 배포 전 원문 페이지 대조 필요 없음 - is_sample=true)",
+          "effective_date": null,
+          "checked_at": "2026-12-23",
+          "fact_check_level": "confirmed",
+          "rights_status": "own_work",
+          "rights_note": "가상 테스트용 자체 작성 문항"
+        }
+      ],
+      "validity": {
+        "standard_version": "KH-ADV-SAMPLE-2026",
+        "law_expiry_type": "no_expiry",
+        "law_expiry_date": null,
+        "review_due_date": "2027-06-30"
+      },
+      "verification": {
+        "author_ai": "gemini",
+        "reviewer_ai": "chatgpt",
+        "blind_review_done": true,
+        "source_verified_by_human": true,
+        "calc_verified_by": "not_applicable",
+        "human_checked": true,
+        "approved_at": "2026-12-23T21:45:00+09:00",
+        "history": [
+          {
+            "revision": 1,
+            "date": "2026-12-23",
+            "actor": "gemini",
+            "action": "drafted",
+            "note": "가상 테스트 샘플 1번(한능검 객관식) 작성"
+          },
+          {
+            "revision": 1,
+            "date": "2026-12-23",
+            "actor": "human",
+            "action": "approved",
+            "note": "테스트용 가상 샘플 승인 상태 시뮬레이션"
+          }
+        ]
+      },
+      "tags": ["sample", "joseon", "mcq"]
+    },
+    {
+      "id": "SK-000001",
+      "revision": 1,
+      "replaces_id": null,
+      "exam_id": "kbs-korean",
+      "unit_id": "kbs_orthography",
+      "learning_objective": "공통 지문에서 표준어 및 한글 맞춤법 규정을 적용해 바른 표기를 판별한다 (가상 샘플)",
+      "similarity_group_id": "SIM-KBS-SAMPLE-001",
+      "question_type": "mcq",
+      "difficulty": 1,
+      "source_type": "original_theory",
+      "status": "verified",
+      "passage_id": "P-K-0001",
+      "set_order": 1,
+      "stem": "[가상 샘플] 윗글 (나)의 '며칠'과 관련하여 한글 맞춤법 표기 설명으로 가장 적절한 것은?",
+      "stimulus_box": null,
+      "choices": [
+        { "id": "A", "text": "'몇 일'이 바른 표기이므로 '며칠'은 틀린 표기이다." },
+        { "id": "B", "text": "어원이 분명하지 않은 것으로 보아 소리 나는 대로 '며칠'로 적는다." },
+        { "id": "C", "text": "'몇일'과 '며칠'을 모두 복수 표준어로 인정한다." },
+        { "id": "D", "text": "날짜를 셀 때만 '몇일'로 적고 기간을 나타낼 때만 '며칠'로 적는다." },
+        { "id": "E", "text": "공식 문서에서는 반드시 '몇 일'로 띄어 적어야 한다." }
+      ],
+      "media": [],
+      "math_blocks": [],
+      "calculation_spec": null,
+      "sub_questions": [],
+      "answer": {
+        "grading_mode": "auto_mcq",
+        "correct_choice_id": "B",
+        "model_answer": null,
+        "required_keywords": [],
+        "accepted_aliases": [],
+        "numeric_value": null,
+        "unit": null
+      },
+      "explanation": {
+        "core": "한글 맞춤법 제27항 붙임 2에 따라 '며칠'은 어원이 분명하지 않거나 원뜻에서 멀어진 경우로 보아 소리 나는 대로 '며칠'만 바른 표기로 인정한다.",
+        "choice_notes": {
+          "A": "'몇 일'은 잘못된 표기이다.",
+          "B": "정답. 날짜와 기간 모두 '며칠'로 통일해 적는다.",
+          "C": "'몇일'은 표준어가 아니므로 복수 표준어 설명은 틀렸다.",
+          "D": "날짜와 기간을 구분해 표기하지 않고 모두 '며칠'로 적는다.",
+          "E": "공식 문서에서도 '며칠'이 바른 표기이다."
+        },
+        "steps_latex": [],
+        "detail": "본 문항은 공통 지문(passage_id: P-K-0001) 참조 및 어문 규범 해설 구조를 검증하기 위한 가상 테스트 샘플이다.",
+        "pitfalls": "'몇 월 며칠'에서 '몇 월'에 이끌려 '몇 일'로 잘못 적는 실수가 잦다.",
+        "memory_tip": "언제나 '며칠' 하나만 맞다 (몇일 X, 몇 일 X).",
+        "comparison_table": null,
+        "concept_ids": ["KBS-CONCEPT-ORTHO-SAMPLE"],
+        "related_ids": []
+      },
+      "references": [
+        {
+          "ref_id": "REF-SAMPLE-KBS-01",
+          "org": "국립국어원",
+          "doc_title": "한글 맞춤법 제27항 붙임 2 (가상 샘플 참조)",
+          "url_or_biblio": "https://www.korean.go.kr/kornorms/regltn/regltnView.do",
+          "section_or_page": "한글 맞춤법 제4장 제4절 제27항",
+          "effective_date": null,
+          "checked_at": "2026-12-23",
+          "fact_check_level": "confirmed",
+          "rights_status": "own_work",
+          "rights_note": "가상 테스트용 자체 작성 문항 및 예문"
+        }
+      ],
+      "validity": {
+        "standard_version": "KBS-SAMPLE-2026",
+        "law_expiry_type": "no_expiry",
+        "law_expiry_date": null,
+        "review_due_date": "2027-06-30"
+      },
+      "verification": {
+        "author_ai": "gemini",
+        "reviewer_ai": "chatgpt",
+        "blind_review_done": true,
+        "source_verified_by_human": true,
+        "calc_verified_by": "not_applicable",
+        "human_checked": true,
+        "approved_at": "2026-12-23T21:45:00+09:00",
+        "history": [
+          {
+            "revision": 1,
+            "date": "2026-12-23",
+            "actor": "gemini",
+            "action": "drafted",
+            "note": "가상 테스트 샘플 2번(KBS 공통 지문 세트형) 작성"
+          },
+          {
+            "revision": 1,
+            "date": "2026-12-23",
+            "actor": "human",
+            "action": "approved",
+            "note": "테스트용 가상 샘플 승인 상태 시뮬레이션"
+          }
+        ]
+      },
+      "tags": ["sample", "orthography", "passage-set"]
+    },
+    {
+      "id": "SG-000001",
+      "revision": 1,
+      "replaces_id": null,
+      "exam_id": "gas-practical",
+      "unit_id": "gas_calc_basic",
+      "learning_objective": "이상기체 상태방정식을 적용해 부피를 계산하고 절대온도 환산 원리를 서술한다 (가상 샘플)",
+      "similarity_group_id": "SIM-GAS-SAMPLE-001",
+      "question_type": "composite",
+      "difficulty": 2,
+      "source_type": "original_theory",
+      "status": "verified",
+      "passage_id": null,
+      "set_order": null,
+      "stem": "[가상 샘플] 이상기체 2.0 mol이 압력 1.0 atm, 온도 300.0 K 상태에 있다. 기체상수 R = 0.082 L·atm/(mol·K)로 주어질 때 다음 소문항에 답하시오.",
+      "stimulus_box": null,
+      "choices": null,
+      "media": [],
+      "math_blocks": [
+        {
+          "label": "기본 상태방정식",
+          "latex": "P V = n R T",
+          "display_mode": true,
+          "fallback_text": "P * V = n * R * T"
+        }
+      ],
+      "calculation_spec": null,
+      "sub_questions": [
+        {
+          "sub_id": "s1",
+          "order": 1,
+          "question_type": "calculation",
+          "stem": "(1) 이 이상기체가 차지하는 부피 V [L]를 구하시오.",
+          "choices": null,
+          "math_blocks": [
+            {
+              "label": "부피 식",
+              "latex": "V = \\frac{n R T}{P}",
+              "display_mode": true,
+              "fallback_text": "V = (n * R * T) / P"
+            }
+          ],
+          "calculation_spec": {
+            "formula_id": "gas_ideal_volume",
+            "inputs": [
+              { "name": "n", "value": 2.0, "unit": "mol" },
+              { "name": "R", "value": 0.082, "unit": "L*atm/(mol*K)" },
+              { "name": "T", "value": 300.0, "unit": "K" },
+              { "name": "P", "value": 1.0, "unit": "atm" }
+            ],
+            "expected_unit": "L",
+            "tolerance_pct": 0.5,
+            "rounding_digits": 2
+          },
+          "answer": {
+            "grading_mode": "self_check",
+            "correct_choice_id": null,
+            "model_answer": "49.20 L",
+            "required_keywords": ["V = nRT / P", "49.2", "L"],
+            "accepted_aliases": ["49.2 L", "49.20L"],
+            "numeric_value": 49.2,
+            "unit": "L"
+          },
+          "explanation": {
+            "core": "이상기체 상태방정식 PV = nRT를 V에 대해 정리해 대입하면 49.20 L가 된다.",
+            "choice_notes": null,
+            "steps_latex": [
+              {
+                "label": "공식 정리 및 대입",
+                "latex": "V = \\frac{n R T}{P} = \\frac{2.0 \\times 0.082 \\times 300.0}{1.0} = 49.20\\text{ L}",
+                "display_mode": true,
+                "fallback_text": "V = (2.0 * 0.082 * 300.0) / 1.0 = 49.20 L"
+              }
+            ],
+            "detail": "압력(atm), 기체상수(L·atm/(mol·K)), 온도(K)의 단위가 일치하므로 결과 단위는 L로 도출된다.",
+            "pitfalls": "섭씨온도(°C)가 주어졌을 때 273.15를 더해 절대온도(K)로 환산하는 단계를 누락하지 않도록 주의한다.",
+            "memory_tip": "기체상수 R = 0.082는 L·atm 기준",
+            "comparison_table": null,
+            "concept_ids": ["GAS-CONCEPT-IDEAL-GAS-SAMPLE"],
+            "related_ids": []
+          }
+        },
+        {
+          "sub_id": "s2",
+          "order": 2,
+          "question_type": "short",
+          "stem": "(2) 이상기체 상태방정식에서 온도 T에 반드시 사용해야 하는 온도 단위의 명칭과 기호를 쓰시오.",
+          "choices": null,
+          "math_blocks": [],
+          "calculation_spec": null,
+          "answer": {
+            "grading_mode": "self_check",
+            "correct_choice_id": null,
+            "model_answer": "절대온도 (켈빈, K)",
+            "required_keywords": ["절대온도", "K"],
+            "accepted_aliases": ["켈빈(K)", "절대온도(K)"],
+            "numeric_value": null,
+            "unit": null
+          },
+          "explanation": {
+            "core": "이상기체 상태방정식의 온도 T는 절대온도(켈빈, K)를 사용해야 한다.",
+            "choice_notes": null,
+            "steps_latex": [],
+            "detail": "섭씨온도 t(°C)를 그대로 넣으면 0°C나 음수 온도에서 부피·압력이 0 또는 음수가 되는 물리적 모순이 발생한다.",
+            "pitfalls": "단위 기호 'K'는 도 기호(°)를 붙이지 않는다.",
+            "memory_tip": "T(K) = t(°C) + 273.15",
+            "comparison_table": null,
+            "concept_ids": ["GAS-CONCEPT-IDEAL-GAS-SAMPLE"],
+            "related_ids": []
+          }
+        }
+      ],
+      "answer": {
+        "grading_mode": "composite",
+        "correct_choice_id": null,
+        "model_answer": "(1) 49.20 L / (2) 절대온도(K)",
+        "required_keywords": ["49.2", "절대온도"],
+        "accepted_aliases": [],
+        "numeric_value": null,
+        "unit": null
+      },
+      "explanation": {
+        "core": "소문항 (1) 계산형(KaTeX 수식·Python 자동 검산)과 (2) 단답형 자가채점을 함께 검증하는 가스기사 실기 가상 복합 문항이다.",
+        "choice_notes": null,
+        "steps_latex": [],
+        "detail": "실제 가스기사 실기 문제 제작 시에는 큐넷 2027 출제기준 원문과 국가법령정보센터·KGS Code 원문을 대조해 수록한다.",
+        "pitfalls": "단위 표기 누락 시 실기 감점 위험이 있으므로 최종 수치와 단위를 항상 함께 기재한다.",
+        "memory_tip": "단위 일관성 확인 → 공식 대입 → 단위 기재",
+        "comparison_table": null,
+        "concept_ids": ["GAS-CONCEPT-IDEAL-GAS-SAMPLE"],
+        "related_ids": []
+      },
+      "references": [
+        {
+          "ref_id": "REF-SAMPLE-GAS-01",
+          "org": "일반 열역학·가스기초 원리 (가상 샘플)",
+          "doc_title": "이상기체 상태방정식(PV = nRT) 기초 원리",
+          "url_or_biblio": "https://www.q-net.or.kr/crf005.do?id=crf00503s02&jmCd=1471",
+          "section_or_page": "가상 테스트 샘플 (법령 비의존 물리 기초식)",
+          "effective_date": null,
+          "checked_at": "2026-12-23",
+          "fact_check_level": "confirmed",
+          "rights_status": "own_work",
+          "rights_note": "가상 테스트용 자체 작성 계산·단답 복합 문항"
+        }
+      ],
+      "validity": {
+        "standard_version": "GAS-SAMPLE-PHYSICS",
+        "law_expiry_type": "no_expiry",
+        "law_expiry_date": null,
+        "review_due_date": "2027-06-30"
+      },
+      "verification": {
+        "author_ai": "gemini",
+        "reviewer_ai": "chatgpt",
+        "blind_review_done": true,
+        "source_verified_by_human": true,
+        "calc_verified_by": "python_script",
+        "human_checked": true,
+        "approved_at": "2026-12-23T21:45:00+09:00",
+        "history": [
+          {
+            "revision": 1,
+            "date": "2026-12-23",
+            "actor": "gemini",
+            "action": "drafted",
+            "note": "가상 테스트 샘플 3번(가스 소문항 복합·계산형) 작성"
+          },
+          {
+            "revision": 1,
+            "date": "2026-12-23",
+            "actor": "python_script",
+            "action": "calc_verified",
+            "note": "gas_ideal_volume 자동 검산 49.20 L 일치 확인"
+          },
+          {
+            "revision": 1,
+            "date": "2026-12-23",
+            "actor": "human",
+            "action": "approved",
+            "note": "테스트용 가상 샘플 승인 상태 시뮬레이션"
+          }
+        ]
+      },
+      "tags": ["sample", "composite", "calculation", "katex"]
+    }
+  ],
+  "tombstone_generation": 1,
+  "tombstones": [
+    {
+      "question_id": "SH-000099",
+      "revision": 1,
+      "reason": "[가상 샘플] 중지 목록(Tombstone) 구조 검증용 회수 이력 예시",
+      "invalidated_for_stats": true,
+      "replaced_by_id": null,
+      "revoked_at": "2026-12-23T21:00:00+09:00"
+    }
+  ]
+}

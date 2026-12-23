@@ -1,0 +1,42 @@
+# Secrets and private files
+.env
+.env.*
+!.env.example
+private/
+personal/
+*.private.*
+
+# Copyrighted / raw source materials & personal question banks (NEVER commit to public repo)
+raw-materials/
+data/
+packs/
+*.studynote.zip
+tombstones.json
+
+# Local DB, user study records, and backups
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite*-*
+*.bak
+backups/
+user-data/
+local-data/
+studynote-backup-*.json
+
+# Node / Web build artifacts (includes built dist/packs/*.studynote.zip)
+node_modules/
+dist/
+build/
+.cache/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

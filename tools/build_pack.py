@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""StudyNote (합격노트) Question Pack Builder (.studynote.zip).
+
+Python 3.12 standard library only.
+Runs validate_bank.py first and packages ONLY eligible verified questions
+(status=='verified', human_checked==True, approved_at present, not tombstoned)
+together with referenced units, passages, cumulative tombstones, and local assets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import validate_bank as vb  # noqa: E402
+
+KST = dt.timezone(dt.timedelta(hours=9))
+
+
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _is_export_eligible(
+    q: dict[str, Any],
+    tombstone_keys: set[tuple[str, int]],
+    today_kst: dt.date,
+) -> tuple[bool, str]:
+    if q.get("status") != "verified":
+        return False, f"status={q.get('status')}"
+    ver = q.get("verification") or {}
+    if ver.get("human_checked") is not True or not ver.get("approved_at"):
+        return False, "missing human_checked/approved_at"
+    qid = q.get("id")
+    rev = q.get("revision")
+    if isinstance(qid, str) and isinstance(rev, int) and (qid, rev) in tombstone_keys:
+        return False, "tombstoned"
+    val = q.get("validity") or {}
+    if val.get("law_expiry_type") == "unconfirmed":
+        return False, "unconfirmed law_expiry_type"
+    due = vb._parse_date(val.get("review_due_date", ""))
+    if due is None or today_kst >= due:
+        return False, f"review_due_date expired ({due})"
+    if val.get("law_expiry_type") == "fixed_date":
+        exp = vb._parse_date(val.get("law_expiry_date", ""))
+        if exp is None or today_kst >= exp:
+            return False, f"law_expiry_date expired ({exp})"
+    return True, "ok"
+
+
+def build_pack(
+    input_file: Path,
+    output_zip: Path,
+    check_date: dt.date | None = None,
+    include_unverified_guard_test: bool = False,
+    tombstones_out: Path | None = None,
+) -> dict[str, Any]:
+    today_kst = check_date or dt.datetime.now(KST).date()
+    data = json.loads(input_file.read_text(encoding="utf-8"))
+
+    issues = vb.validate_bank(data, check_date=today_kst)
+    errors = [i for i in issues if i.severity == "ERROR"]
+    if errors:
+        err_lines = "\n".join(f"  - [{e.code}] {e.location}: {e.message}" for e in errors)
+        raise ValueError(f"validate_bank 오류 {len(errors)}건으로 패키징을 중단합니다:\n{err_lines}")
+
+    tombstones = data.get("tombstones", [])
+    tombstone_keys = {
+        (t["question_id"], t["revision"])
+        for t in tombstones
+        if isinstance(t, dict) and "question_id" in t and "revision" in t
+    }
+
+    selected_questions: list[dict[str, Any]] = []
+    skipped: list[tuple[str, str]] = []
+    verified_count = 0
+
+    for q in data.get("questions", []):
+        if not isinstance(q, dict):
+            continue
+        ok, reason = _is_export_eligible(q, tombstone_keys, today_kst)
+        if ok:
+            selected_questions.append(q)
+            verified_count += 1
+        elif include_unverified_guard_test and q.get("status") != "deprecated":
+            # Keep original unverified status untouched so app hard-guard blocking can be tested honestly.
+            selected_questions.append(q)
+        else:
+            skipped.append((str(q.get("id")), reason))
+
+    if not include_unverified_guard_test and verified_count == 0:
+        raise ValueError(
+            "출제 가능한 verified 문항이 0건입니다. "
+            "(하드 가드 차단 테스트 전용 팩을 만들려면 --include-unverified-guard-test 를 명시하세요.)"
+        )
+
+    referenced_unit_ids = {q.get("unit_id") for q in selected_questions if q.get("unit_id")}
+    referenced_passage_ids = {q.get("passage_id") for q in selected_questions if q.get("passage_id")}
+
+    selected_units = [
+        u for u in data.get("units", [])
+        if isinstance(u, dict) and u.get("unit_id") in referenced_unit_ids
+    ]
+    selected_passages = [
+        p for p in data.get("passages", [])
+        if isinstance(p, dict) and p.get("passage_id") in referenced_passage_ids
+    ]
+
+    # Collect local asset paths referenced by selected questions/passages
+    asset_paths: set[str] = set()
+    for obj in selected_questions + selected_passages:
+        for m in obj.get("media") or []:
+            if isinstance(m, dict) and isinstance(m.get("path"), str):
+                asset_paths.add(m["path"])
+
+    base_dir = input_file.parent
+    missing_assets = [ap for ap in sorted(asset_paths) if not (base_dir / ap).is_file()]
+    if missing_assets:
+        raise FileNotFoundError(f"참조된 로컬 자산 파일이 없습니다: {', '.join(missing_assets)}")
+
+    exam_ids = sorted({q.get("exam_id") for q in selected_questions if q.get("exam_id")})
+    standard_versions_by_exam: dict[str, str] = {}
+    for q in selected_questions:
+        eid = q.get("exam_id")
+        std = (q.get("validity") or {}).get("standard_version")
+        if eid and std and eid not in standard_versions_by_exam:
+            standard_versions_by_exam[eid] = std
+
+    tombstone_gen = int(data.get("tombstone_generation", 0))
+    tombstone_gens_by_exam = {eid: tombstone_gen for eid in exam_ids}
+
+    questions_bytes = (json.dumps(selected_questions, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    units_bytes = (json.dumps(selected_units, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    passages_bytes = (json.dumps(selected_passages, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tombstones_payload = {
+        "tombstone_generation": tombstone_gen,
+        "tombstone_generations_by_exam": tombstone_gens_by_exam,
+        "tombstones": tombstones,
+    }
+    tombstones_bytes = (json.dumps(tombstones_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    src_manifest = dict(data.get("manifest") or {})
+    pack_manifest = {
+        "schema_version": data.get("schema_version", "1.0.0"),
+        "pack_id": src_manifest["pack_id"],
+        "pack_version": src_manifest["pack_version"],
+        "title": src_manifest["title"],
+        "min_app_version": src_manifest["min_app_version"],
+        "created_at": dt.datetime.now(KST).isoformat(timespec="seconds"),
+        "is_sample": bool(src_manifest.get("is_sample", False)),
+        "guard_test_only": bool(include_unverified_guard_test and verified_count == 0),
+        "description": src_manifest.get("description", ""),
+        "exam_ids": exam_ids,
+        "standard_versions_by_exam": standard_versions_by_exam,
+        "question_count": len(selected_questions),
+        "verified_count": verified_count,
+        "passage_count": len(selected_passages),
+        "tombstone_generation": tombstone_gen,
+        "tombstone_generations_by_exam": tombstone_gens_by_exam,
+        "tombstone_count": len(tombstones),
+        "questions_sha256": _sha256_bytes(questions_bytes),
+    }
+    manifest_bytes = (json.dumps(pack_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", manifest_bytes)
+        zf.writestr("units.json", units_bytes)
+        zf.writestr("passages.json", passages_bytes)
+        zf.writestr("questions.json", questions_bytes)
+        zf.writestr("tombstones.json", tombstones_bytes)
+        for ap in sorted(asset_paths):
+            zf.write(base_dir / ap, arcname=ap)
+
+    if tombstones_out is not None:
+        tombstones_out.parent.mkdir(parents=True, exist_ok=True)
+        tombstones_out.write_bytes(tombstones_bytes)
+
+    return {
+        "output": str(output_zip),
+        "tombstones_out": str(tombstones_out) if tombstones_out is not None else None,
+        "pack_id": pack_manifest["pack_id"],
+        "pack_version": pack_manifest["pack_version"],
+        "question_count": len(selected_questions),
+        "verified_count": verified_count,
+        "skipped_count": len(skipped),
+        "tombstone_generation": pack_manifest["tombstone_generation"],
+        "guard_test_only": pack_manifest["guard_test_only"],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="합격노트(StudyNote) 검증 완료 문제팩(.studynote.zip) 빌더")
+    parser.add_argument("input_file", type=Path, help="문제은행 JSON 경로")
+    parser.add_argument("-o", "--out", type=Path, default=None, help="출력 .studynote.zip 경로")
+    parser.add_argument(
+        "--tombstones-out",
+        type=Path,
+        default=None,
+        help="PC 최신 중지 목록 단독 JSON(tombstones.json) 출력 경로",
+    )
+    parser.add_argument("--check-date", type=str, default=None, help="KST 기준일 (YYYY-MM-DD)")
+    parser.add_argument(
+        "--include-unverified-guard-test",
+        action="store_true",
+        help="미검증 문항을 원상태 그대로 포함해 앱의 하드 가드 차단 테스트 전용 팩 생성",
+    )
+    args = parser.parse_args(argv)
+
+    if not args.input_file.is_file():
+        print(f"[ERROR] 입력 파일을 찾을 수 없습니다: {args.input_file}", file=sys.stderr)
+        return 1
+
+    check_date = None
+    if args.check_date:
+        check_date = vb._parse_date(args.check_date)
+        if check_date is None:
+            print(f"[ERROR] 잘못된 --check-date 형식: {args.check_date}", file=sys.stderr)
+            return 1
+
+    try:
+        raw = json.loads(args.input_file.read_text(encoding="utf-8"))
+        manifest = raw.get("manifest") or {}
+        pack_id = manifest.get("pack_id", args.input_file.stem)
+        pack_ver = manifest.get("pack_version", "0.1.0")
+        default_out = Path("dist/packs") / f"{pack_id}-{pack_ver}.studynote.zip"
+        out_path = args.out or default_out
+        summary = build_pack(
+            args.input_file,
+            out_path,
+            check_date=check_date,
+            include_unverified_guard_test=args.include_unverified_guard_test,
+            tombstones_out=args.tombstones_out,
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[ERROR] 패키징 실패: {exc}", file=sys.stderr)
+        return 1
+
+    mode_tag = " [하드가드 차단 테스트 전용]" if summary["guard_test_only"] else ""
+    print(f"[OK] 문제팩 빌드 완료{mode_tag}: {summary['output']}")
+    if summary.get("tombstones_out"):
+        print(f"[OK] PC 최신 중지 목록 출력 완료: {summary['tombstones_out']}")
+    print(
+        f"     pack={summary['pack_id']}@{summary['pack_version']} | "
+        f"수록={summary['question_count']} (verified={summary['verified_count']}, 제외={summary['skipped_count']}) | "
+        f"tombstone_gen={summary['tombstone_generation']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

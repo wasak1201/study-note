@@ -1,0 +1,116 @@
+{
+  "blind_export_version": "1.0.0",
+  "exported_at_kst": "2026-12-23T22:45:24+09:00",
+  "instructions": "정답과 해설이 제거된 블라인드 독립 풀이 파일입니다. 각 문항의 독립 답안, 보기별 판단 요약, 가능한 대안 답, 조건 누락 여부, 확인한 공식 근거 위치를 기록하세요. 확인하지 못한 근거는 반드시 '미확인'으로 남기세요.",
+  "item_count": 3,
+  "items": [
+    {
+      "blind_id": "BLIND-0001",
+      "revision": 1,
+      "exam_id": "kh-advanced",
+      "standard_version": "KH-ADV-SAMPLE-2026",
+      "reference_due_date": "2027-06-30",
+      "question_type": "mcq",
+      "stem": "[가상 샘플] 다음 설명에 해당하는 조선 시대 국왕의 업적으로 옳은 것은?",
+      "stimulus_box": "집현전을 설치하여 학문 연구를 장려하고, 백성이 쉽게 익혀 날마다 쓸 수 있도록 새로운 문자를 창제·반포하였다.",
+      "choices": [
+        {
+          "id": "A",
+          "text": "경국대전을 완성하여 반포하였다."
+        },
+        {
+          "id": "B",
+          "text": "훈민정음을 창제하고 반포하였다."
+        },
+        {
+          "id": "C",
+          "text": "대동법을 경기도에 처음 실시하였다."
+        },
+        {
+          "id": "D",
+          "text": "수원 화성을 축조하고 규장각을 육성하였다."
+        },
+        {
+          "id": "E",
+          "text": "호패법을 처음 시행하고 사병을 혁파하였다."
+        }
+      ]
+    },
+    {
+      "blind_id": "BLIND-0002",
+      "revision": 1,
+      "exam_id": "kbs-korean",
+      "standard_version": "KBS-SAMPLE-2026",
+      "reference_due_date": "2027-06-30",
+      "question_type": "mcq",
+      "stem": "[가상 샘플] 윗글 (나)의 '며칠'과 관련하여 한글 맞춤법 표기 설명으로 가장 적절한 것은?",
+      "passage": {
+        "title": "[가상 샘플 공통 지문] 공공 안내문 다듬기",
+        "content": "(가) 회의 자료는 내일 오전까지 제출하여 주시기 바랍니다. (나) 며칠 전 공지한 일정은 변동 없이 진행됩니다.",
+        "media": [],
+        "math_blocks": []
+      },
+      "choices": [
+        {
+          "id": "A",
+          "text": "'몇 일'이 바른 표기이므로 '며칠'은 틀린 표기이다."
+        },
+        {
+          "id": "B",
+          "text": "어원이 분명하지 않은 것으로 보아 소리 나는 대로 '며칠'로 적는다."
+        },
+        {
+          "id": "C",
+          "text": "'몇일'과 '며칠'을 모두 복수 표준어로 인정한다."
+        },
+        {
+          "id": "D",
+          "text": "날짜를 셀 때만 '몇일'로 적고 기간을 나타낼 때만 '며칠'로 적는다."
+        },
+        {
+          "id": "E",
+          "text": "공식 문서에서는 반드시 '몇 일'로 띄어 적어야 한다."
+        }
+      ]
+    },
+    {
+      "blind_id": "BLIND-0003",
+      "revision": 1,
+      "exam_id": "gas-practical",
+      "standard_version": "GAS-SAMPLE-PHYSICS",
+      "reference_due_date": "2027-06-30",
+      "question_type": "composite",
+      "stem": "[가상 샘플] 이상기체 2.0 mol이 압력 1.0 atm, 온도 300.0 K 상태에 있다. 기체상수 R = 0.082 L·atm/(mol·K)로 주어질 때 다음 소문항에 답하시오.",
+      "math_blocks": [
+        {
+          "label": "기본 상태방정식",
+          "latex": "P V = n R T",
+          "display_mode": true,
+          "fallback_text": "P * V = n * R * T"
+        }
+      ],
+      "sub_questions": [
+        {
+          "sub_id": "s1",
+          "order": 1,
+          "question_type": "calculation",
+          "stem": "(1) 이 이상기체가 차지하는 부피 V [L]를 구하시오.",
+          "math_blocks": [
+            {
+              "label": "부피 식",
+              "latex": "V = \\frac{n R T}{P}",
+              "display_mode": true,
+              "fallback_text": "V = (n * R * T) / P"
+            }
+          ]
+        },
+        {
+          "sub_id": "s2",
+          "order": 2,
+          "question_type": "short",
+          "stem": "(2) 이상기체 상태방정식에서 온도 T에 반드시 사용해야 하는 온도 단위의 명칭과 기호를 쓰시오."
+        }
+      ]
+    }
+  ]
+}
