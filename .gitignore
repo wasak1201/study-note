@@ -8,8 +8,11 @@ personal/
 
 # Copyrighted / raw source materials & personal question banks (NEVER commit to public repo)
 raw-materials/
+notes/
+textbooks/
 data/
 packs/
+docs/*.diff
 *.studynote.zip
 tombstones.json
 

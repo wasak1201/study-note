@@ -1,6 +1,9 @@
 import {
   DB_NAME,
   DB_VERSION,
+  EXAM_LABELS,
+  EXAM_PAST_CONFIG,
+  PACK_TYPE_LABELS,
   addDaysKst,
   compareSemver,
   createSessionId,
@@ -11,6 +14,7 @@ import {
   makePassageKey,
 } from "./constants.js";
 import { checkQuestionEligibility } from "./guard.js";
+import { findPastExamDuplicate, getUserPastPackId } from "./past_exam.js";
 
 let dbPromise = null;
 
@@ -100,6 +104,12 @@ export function openDB() {
         qs.createIndex("by_pack", "_pack_id", { unique: false });
         qs.createIndex("by_status", "status", { unique: false });
       }
+      if (!db.objectStoreNames.contains("concepts")) {
+        const cs = db.createObjectStore("concepts", { keyPath: "concept_id" });
+        cs.createIndex("by_exam", "exam_id", { unique: false });
+        cs.createIndex("by_unit", "unit_id", { unique: false });
+        cs.createIndex("by_pack", "_pack_id", { unique: false });
+      }
       if (!db.objectStoreNames.contains("media")) {
         db.createObjectStore("media", { keyPath: "asset_key" });
       }
@@ -161,10 +171,11 @@ export async function getMediaBlob(assetKey) {
 }
 
 export async function loadSnapshot() {
-  const [packs, questions, progressList, logs, settingsList, tombstones, mediaRows] =
+  const [packs, questions, concepts, progressList, logs, settingsList, tombstones, mediaRows] =
     await Promise.all([
       getAllFromStore("packs"),
       getAllFromStore("questions"),
+      getAllFromStore("concepts"),
       getAllFromStore("study_progress"),
       getAllFromStore("study_logs"),
       getAllFromStore("settings"),
@@ -208,6 +219,8 @@ export async function loadSnapshot() {
   return {
     packs,
     questions,
+    concepts,
+    storedConceptMap: new Map(concepts.map((c) => [c.concept_id, c])),
     progressList,
     progressMap,
     logs,
@@ -244,10 +257,92 @@ async function mergeTombstonesInTx(tombStore, incomingList) {
   }
 }
 
+const VALID_PACK_TYPES = new Set(["full", "questions", "textbook"]);
+
+/**
+ * Validates pack_type against actual questions/concepts payloads before DB install/replace.
+ * - Legacy packs without manifest.pack_type keep content-based inference.
+ * - Declared pack_type must strictly match actual payload:
+ *   full => questions > 0 && concepts > 0
+ *   questions => questions > 0 && concepts === 0
+ *   textbook => concepts > 0 && questions === 0
+ * - Rejects expectedPackType mismatch and cross-type overwrite on an existing pack_id.
+ */
+export function validatePackTypeAndContents({
+  manifest,
+  questions = [],
+  concepts = [],
+  expectedPackType = null,
+  existingPack = null,
+}) {
+  if (!Array.isArray(questions) || !Array.isArray(concepts)) {
+    throw new Error("학습 팩의 questions/concepts 형식이 올바르지 않습니다.");
+  }
+  const qLen = questions.length;
+  const cLen = concepts.length;
+
+  let resolvedPackType;
+  if (manifest?.pack_type !== undefined && manifest?.pack_type !== null && manifest?.pack_type !== "") {
+    if (!VALID_PACK_TYPES.has(manifest.pack_type)) {
+      throw new Error(`지원하지 않는 팩 유형입니다: '${manifest.pack_type}' (허용: full | questions | textbook)`);
+    }
+    resolvedPackType = manifest.pack_type;
+  } else {
+    if (qLen > 0 && cLen > 0) resolvedPackType = "full";
+    else if (cLen > 0 && qLen === 0) resolvedPackType = "textbook";
+    else if (qLen > 0 && cLen === 0) resolvedPackType = "questions";
+    else throw new Error("문항과 개념이 모두 비어 있는 학습 팩은 설치할 수 없습니다.");
+  }
+
+  if (resolvedPackType === "full" && (qLen === 0 || cLen === 0)) {
+    throw new Error(
+      `팩 내용 불일치: '전체 통합본 팩(full)'은 문항과 개념이 모두 1건 이상 포함되어야 합니다 (현재 문항 ${qLen}건, 개념 ${cLen}건).`
+    );
+  }
+  if (resolvedPackType === "questions" && (qLen === 0 || cLen > 0)) {
+    throw new Error(
+      `팩 내용 불일치: '문제 팩(questions)'은 문항만 포함해야 합니다 (현재 문항 ${qLen}건, 개념 ${cLen}건).`
+    );
+  }
+  if (resolvedPackType === "textbook" && (cLen === 0 || qLen > 0)) {
+    throw new Error(
+      `팩 내용 불일치: '기본서 팩(textbook)'은 개념만 포함해야 합니다 (현재 문항 ${qLen}건, 개념 ${cLen}건).`
+    );
+  }
+
+  if (expectedPackType && resolvedPackType !== expectedPackType) {
+    throw new Error(
+      `팩 유형 불일치: '${PACK_TYPE_LABELS[expectedPackType] || expectedPackType}' 불러오기를 선택했으나, 이 파일은 '${
+        PACK_TYPE_LABELS[resolvedPackType] || resolvedPackType
+      }'입니다.`
+    );
+  }
+
+  if (existingPack) {
+    const existingType =
+      existingPack.pack_type ||
+      (Number(existingPack.question_count || 0) > 0 && Number(existingPack.concept_count || 0) > 0
+        ? "full"
+        : Number(existingPack.concept_count || 0) > 0 && Number(existingPack.question_count || 0) === 0
+        ? "textbook"
+        : "questions");
+    if (existingType !== resolvedPackType) {
+      throw new Error(
+        `동일 pack_id 유형 충돌 거부: 기존 '${PACK_TYPE_LABELS[existingType] || existingType}'을(를) '${
+          PACK_TYPE_LABELS[resolvedPackType] || resolvedPackType
+        }'으로 덮어쓸 수 없습니다.`
+      );
+    }
+  }
+
+  return resolvedPackType;
+}
+
 /**
  * Atomically imports a validated .studynote.zip pack.
  * Fixes MVP_CODE_AUDIT Critical #1, #2 & Major #6, #10:
  * - Requires valid tombstones payload (never defaults missing tombstones to empty)
+ * - Rejects pack_type vs payload mismatch and cross-type overwrite before touching stores
  * - Rejects pack SemVer downgrade and per-question revision downgrade
  * - Rejects cross-pack question ID collision
  * - Clears old media of the same pack_id before inserting version-scoped media keys
@@ -255,18 +350,35 @@ async function mergeTombstonesInTx(tombStore, incomingList) {
  * - Explicit tx.abort() on any error
  */
 export async function importPackAtomic(parsedPack) {
-  const { manifest, units, passages, questions, tombstonesPayload, mediaEntries } = parsedPack;
+  const {
+    manifest,
+    units,
+    passages,
+    questions = [],
+    concepts = [],
+    tombstonesPayload,
+    mediaEntries = [],
+    expectedPackType = null,
+  } = parsedPack;
   if (!tombstonesPayload || !Number.isInteger(tombstonesPayload.tombstone_generation) || !Array.isArray(tombstonesPayload.tombstones)) {
     throw new Error("중지 목록(tombstones.json)이 누락되었거나 형식이 손상되었습니다.");
   }
 
+  const resolvedPackType = validatePackTypeAndContents({
+    manifest,
+    questions,
+    concepts,
+    expectedPackType,
+  });
+
   const db = await openDB();
   const nowIso = getKstIsoNow();
-  const tx = db.transaction(["packs", "questions", "media", "tombstones", "settings"], "readwrite");
+  const tx = db.transaction(["packs", "questions", "concepts", "media", "tombstones", "settings"], "readwrite");
 
   try {
     const packStore = tx.objectStore("packs");
     const qStore = tx.objectStore("questions");
+    const cStore = tx.objectStore("concepts");
     const mediaStore = tx.objectStore("media");
     const tombStore = tx.objectStore("tombstones");
     const setStore = tx.objectStore("settings");
@@ -279,6 +391,13 @@ export async function importPackAtomic(parsedPack) {
     }
     const existingPack = await reqToPromise(packStore.get(manifest.pack_id));
     if (existingPack) {
+      validatePackTypeAndContents({
+        manifest,
+        questions,
+        concepts,
+        expectedPackType,
+        existingPack,
+      });
       const cmp = compareSemver(manifest.pack_version, existingPack.pack_version);
       if (cmp === null || cmp < 0) {
         throw new Error(
@@ -303,6 +422,17 @@ export async function importPackAtomic(parsedPack) {
         }
       }
     }
+    for (const c of concepts) {
+      if (!c || typeof c.concept_id !== "string" || !c.concept_id.trim()) {
+        throw new Error("기본서 개념(concepts.json)에 유효한 concept_id가 없습니다.");
+      }
+      const existingC = await reqToPromise(cStore.get(c.concept_id));
+      if (existingC && existingC._pack_id !== manifest.pack_id) {
+        throw new Error(
+          `개념 ID 충돌: '${c.concept_id}'가 이미 다른 팩('${existingC._pack_id}')에 존재합니다.`
+        );
+      }
+    }
 
     // 3. Monotonic tombstone merge (Major #10)
     await mergeTombstonesInTx(tombStore, tombstonesPayload.tombstones);
@@ -318,7 +448,12 @@ export async function importPackAtomic(parsedPack) {
     const byExam = { ...(prevMeta.by_exam || {}) };
     const incomingGlobalGen = Number(tombstonesPayload.tombstone_generation);
     const incomingByExamGen = tombstonesPayload.tombstone_generations_by_exam || {};
-    const packExams = extractPackExamIds(manifest, questions);
+    const packExams = Array.from(
+      new Set([
+        ...extractPackExamIds(manifest, questions),
+        ...concepts.map((c) => c.exam_id).filter(Boolean),
+      ])
+    );
 
     const lockedExamsAfterImport = [];
     for (const eid of packExams) {
@@ -362,7 +497,7 @@ export async function importPackAtomic(parsedPack) {
       updated_at: nowIso,
     });
 
-    // 5. Replace questions belonging to the same pack_id (tagged with pack_id & pack_version)
+    // 5. Replace questions & concepts belonging ONLY to this pack_id (NEVER touches study_progress or study_logs)
     const existingQuestions = await reqToPromise(qStore.index("by_pack").getAll(manifest.pack_id));
     for (const oldQ of existingQuestions) {
       qStore.delete(oldQ.id);
@@ -370,6 +505,18 @@ export async function importPackAtomic(parsedPack) {
     for (const q of questions) {
       qStore.put({
         ...q,
+        _pack_id: manifest.pack_id,
+        _pack_version: manifest.pack_version,
+      });
+    }
+
+    const existingConcepts = await reqToPromise(cStore.index("by_pack").getAll(manifest.pack_id));
+    for (const oldC of existingConcepts) {
+      cStore.delete(oldC.concept_id);
+    }
+    for (const c of concepts) {
+      cStore.put({
+        ...c,
         _pack_id: manifest.pack_id,
         _pack_version: manifest.pack_version,
       });
@@ -401,6 +548,8 @@ export async function importPackAtomic(parsedPack) {
 
     packStore.put({
       ...manifest,
+      pack_type: resolvedPackType,
+      concept_count: concepts.length,
       exam_ids: packExams,
       standard_versions_by_exam: stdByExam,
       units,
@@ -412,7 +561,9 @@ export async function importPackAtomic(parsedPack) {
     return {
       pack_id: manifest.pack_id,
       pack_version: manifest.pack_version,
+      pack_type: resolvedPackType,
       question_count: questions.length,
+      concept_count: concepts.length,
       tombstone_generation: nextGlobalGen,
       locked_exams: lockedExamsAfterImport,
     };
@@ -495,15 +646,20 @@ export async function applyPcTombstonesAtomic(tombstonesPayload) {
 
 export async function deletePackAtomic(packId) {
   const db = await openDB();
-  const tx = db.transaction(["packs", "questions", "media"], "readwrite");
+  const tx = db.transaction(["packs", "questions", "concepts", "media"], "readwrite");
   try {
     const packStore = tx.objectStore("packs");
     const qStore = tx.objectStore("questions");
+    const cStore = tx.objectStore("concepts");
     const mediaStore = tx.objectStore("media");
 
     const packQs = await reqToPromise(qStore.index("by_pack").getAll(packId));
     for (const q of packQs) {
       qStore.delete(q.id);
+    }
+    const packCs = await reqToPromise(cStore.index("by_pack").getAll(packId));
+    for (const c of packCs) {
+      cStore.delete(c.concept_id);
     }
     const allMedia = await reqToPromise(mediaStore.getAll());
     for (const m of allMedia) {
@@ -513,7 +669,124 @@ export async function deletePackAtomic(packId) {
     }
     packStore.delete(packId);
     await txDone(tx);
-    return { pack_id: packId, removed_questions: packQs.length };
+    return { pack_id: packId, removed_questions: packQs.length, removed_concepts: packCs.length };
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+/**
+ * Atomically saves a user-registered official_past question into the local personal past-exam container pack.
+ * Guarantees:
+ * - Works even when 0 packs/questions exist in DB
+ * - Rejects duplicate (exam_id, exam_round, question_number) across ALL packs in DB
+ * - Preserves all existing study_progress, study_logs, tombstones, and PC lock state untouched
+ * - Explicit tx.abort() on any error
+ */
+export async function saveUserPastQuestionAtomic(question) {
+  if (!question || question.source_type !== "official_past" || !question.past_exam) {
+    throw new Error("유효한 공식 기출(official_past) 문항 객체가 아닙니다.");
+  }
+  const examId = question.exam_id;
+  const cfg = EXAM_PAST_CONFIG[examId];
+  if (!cfg || cfg.enabled !== true) {
+    throw new Error(cfg?.reason || "이 자격증은 공식 기출 직접 등록을 지원하지 않습니다.");
+  }
+
+  const localPackId = getUserPastPackId(examId);
+  const db = await openDB();
+  const nowIso = getKstIsoNow();
+  const tx = db.transaction(["packs", "questions"], "readwrite");
+
+  try {
+    const packStore = tx.objectStore("packs");
+    const qStore = tx.objectStore("questions");
+
+    const allQuestions = await reqToPromise(qStore.getAll());
+    const dup = findPastExamDuplicate(
+      allQuestions,
+      examId,
+      question.past_exam.exam_round,
+      question.past_exam.question_number,
+      question.id
+    );
+    if (dup) {
+      throw new Error(
+        `중복 기출 거부: 제${question.past_exam.exam_round}회 ${question.past_exam.question_number}번 문항이 이미 등록되어 있습니다 (${dup.id}).`
+      );
+    }
+
+    const existingById = await reqToPromise(qStore.get(question.id));
+    if (existingById) {
+      if (existingById._pack_id !== localPackId) {
+        throw new Error(
+          `문항 ID 충돌: '${question.id}'는 다른 문제팩('${existingById._pack_id}')에 속합니다.`
+        );
+      }
+      if (Number(question.revision) < Number(existingById.revision)) {
+        throw new Error(
+          `문항 판번호 역행 거부: 현재 rev.${existingById.revision} > 저장 시도 rev.${question.revision}`
+        );
+      }
+    }
+
+    const existingPack = await reqToPromise(packStore.get(localPackId));
+    const existingPackQs = allQuestions.filter((q) => q._pack_id === localPackId && q.id !== question.id);
+    const nextCount = existingPackQs.length + 1;
+    const nextVerifiedCount =
+      existingPackQs.filter((q) => q.status === "verified").length +
+      (question.status === "verified" ? 1 : 0);
+
+    const existingUnits = Array.isArray(existingPack?.units) ? [...existingPack.units] : [];
+    const unitMap = new Map(existingUnits.map((u) => [u.unit_id, u]));
+    for (const du of cfg.defaultUnits || []) {
+      if (!unitMap.has(du.unit_id)) {
+        unitMap.set(du.unit_id, { ...du, exam_id: examId, parent_unit_id: null });
+      }
+    }
+    if (!unitMap.has(question.unit_id)) {
+      unitMap.set(question.unit_id, {
+        unit_id: question.unit_id,
+        exam_id: examId,
+        title: question.unit_id,
+        order: 99,
+        parent_unit_id: null,
+      });
+    }
+
+    const stdVersion = question.validity?.standard_version || cfg.defaultStandard;
+    packStore.put({
+      pack_id: localPackId,
+      pack_version: "1.0.0",
+      min_app_version: "1.0.0",
+      title: `${EXAM_LABELS[examId] || examId} 직접 등록 기출`,
+      is_sample: false,
+      is_user_past_pack: true,
+      exam_ids: [examId],
+      standard_versions_by_exam: { [examId]: stdVersion },
+      question_count: nextCount,
+      verified_count: nextVerifiedCount,
+      units: Array.from(unitMap.values()),
+      passages: existingPack?.passages || [],
+      created_at: existingPack?.created_at || nowIso,
+      installed_at: existingPack?.installed_at || nowIso,
+      updated_at: nowIso,
+    });
+
+    qStore.put({
+      ...question,
+      _pack_id: localPackId,
+      _pack_version: "1.0.0",
+    });
+
+    await txDone(tx);
+    return {
+      pack_id: localPackId,
+      question_id: question.id,
+      revision: question.revision,
+      status: question.status,
+    };
   } catch (err) {
     safeAbort(tx);
     throw err;
@@ -804,6 +1077,48 @@ export async function toggleFavoriteAtomic(question) {
 }
 
 /**
+ * Records 3-level self-assessed mastery ('known' | 'unsure' | 'unknown') on study_progress
+ * while strictly preserving all attempts, counts, Leitner review dates, favorites, and reports.
+ */
+export async function setMasteryAtomic(question, mastery) {
+  if (!["known", "unsure", "unknown"].includes(mastery)) {
+    throw new Error(`유효하지 않은 숙지도 값입니다: ${mastery}`);
+  }
+  const db = await openDB();
+  const tx = db.transaction("study_progress", "readwrite");
+  try {
+    const store = tx.objectStore("study_progress");
+    const prev = await reqToPromise(store.get(question.id));
+    const updated = {
+      question_id: question.id,
+      exam_id: question.exam_id,
+      unit_id: question.unit_id,
+      attempts: 0,
+      correct_count: 0,
+      wrong_count: 0,
+      partial_count: 0,
+      unresolved: false,
+      review_level: 0,
+      next_review_date: null,
+      last_result: null,
+      last_studied_date: null,
+      favorite: false,
+      reports_by_revision: {},
+      last_revision: question.revision,
+      ...(prev || {}),
+      mastery,
+      mastery_updated_at: getKstIsoNow(),
+    };
+    store.put(updated);
+    await txDone(tx);
+    return updated;
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+/**
  * Records an error report scoped strictly to (question.id, question.revision) with unique report_id
  * so older revision reports never block newer verified revisions (MVP_CODE_AUDIT Major #9).
  */
@@ -987,6 +1302,9 @@ export async function restoreBackupAtomic(backupPayload) {
     }
     if (backupPayload.active_session !== undefined) {
       setStore.put({ key: "active_session", value: backupPayload.active_session, updated_at: nowIso });
+    }
+    if (backupPayload.concept_state !== undefined) {
+      setStore.put({ key: "concept_state", value: backupPayload.concept_state, updated_at: nowIso });
     }
 
     setStore.put({

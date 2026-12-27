@@ -1,12 +1,93 @@
-export const APP_VERSION = "1.0.3";
+export const APP_VERSION = "1.3.1";
 export const DB_NAME = "studynote_db_v1";
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 export const BACKUP_FORMAT_VERSION = "1.0.0";
+
+export const PACK_TYPE_LABELS = {
+  full: "전체 통합본 팩",
+  questions: "문제 팩",
+  textbook: "기본서 팩",
+};
+
+export const MASTERY_LABELS = {
+  known: "잘 앎",
+  unsure: "애매함",
+  unknown: "모름",
+};
+
+export const EXAM_ORDER = ["kh-advanced", "kbs-korean", "gas-practical"];
 
 export const EXAM_LABELS = {
   "kh-advanced": "한국사능력검정시험 심화",
   "kbs-korean": "KBS한국어능력시험",
   "gas-practical": "가스기사 실기",
+};
+
+export const EXAM_SHORT_LABELS = {
+  "kh-advanced": "한국사 심화",
+  "kbs-korean": "KBS한국어",
+  "gas-practical": "가스기사 실기",
+};
+
+export const EXAM_SUBTITLES = {
+  "kh-advanced": "5지선다 · 사료·시대·비교",
+  "kbs-korean": "5지선다 · 어휘·어법·독해",
+  "gas-practical": "복합형 · 단답·서술·계산",
+};
+
+/**
+ * Reference exam format for Timed Practice / Mock Exam mode.
+ * When eligible verified questions < fullCount, UI labels it strictly as "시간 제한 연습 (가능 N문항)".
+ */
+export const EXAM_TIMED_DEFAULTS = {
+  "kh-advanced": { fullCount: 50, fullMinutes: 80 },
+  "kbs-korean": { fullCount: 100, fullMinutes: 120 },
+  "gas-practical": { fullCount: 15, fullMinutes: 90 },
+};
+
+export const USER_PAST_PACK_PREFIX = "user-past-";
+
+/**
+ * Official past exam registration policy per certification.
+ * Zero external scraping/bundling: users register only their personally verified official past items locally.
+ */
+export const EXAM_PAST_CONFIG = {
+  "kh-advanced": {
+    enabled: true,
+    idPrefix: "UPH",
+    defaultStandard: "KH-ADV-2026",
+    defaultOrg: "국사편찬위원회",
+    defaultSourceHint: "국사편찬위원회 한국사능력검정시험 자료실 (직접 확인)",
+    defaultUnitId: "kh_past_general",
+    defaultUnitTitle: "공식 기출 (직접 등록)",
+    defaultUnits: [
+      { unit_id: "kh_past_general", title: "공식 기출 (미분류)", order: 90 },
+      { unit_id: "kh_prehistory", title: "선사 시대와 국가의 형성", order: 1 },
+      { unit_id: "kh_ancient", title: "고대·남북국 시대", order: 2 },
+      { unit_id: "kh_goryeo", title: "고려 시대", order: 3 },
+      { unit_id: "kh_joseon_early", title: "조선 전기", order: 4 },
+      { unit_id: "kh_joseon_late", title: "조선 후기", order: 5 },
+      { unit_id: "kh_modern_open", title: "개항기 (근대 태동기)", order: 6 },
+      { unit_id: "kh_colonial", title: "일제 강점기", order: 7 },
+      { unit_id: "kh_contemporary", title: "현대 사회", order: 8 },
+    ],
+  },
+  "kbs-korean": {
+    enabled: false,
+    idPrefix: "UPK",
+    defaultStandard: "KBS-2026",
+    defaultOrg: "KBS한국어진흥원",
+    reason:
+      "KBS한국어능력시험은 공식 기출 전체 공개·이용 조건 확인 전까지 직접 기출 등록을 제한합니다. 저작권이 확인된 변형·이론 문제팩을 이용해 주세요.",
+  },
+  "gas-practical": {
+    enabled: false,
+    idPrefix: "UPG",
+    defaultStandard: "GAS-2027-2029",
+    defaultOrg: "한국산업인력공단(큐넷)",
+    reason:
+      "가스기사 실기는 공식 원문 기출 공개 범위 및 2027 출제기준 판본 확인 전까지 직접 기출 등록을 제한합니다.",
+  },
 };
 
 export const QUESTION_TYPE_LABELS = {

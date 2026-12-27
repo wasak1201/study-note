@@ -133,6 +133,24 @@ class ValidateBankTests(unittest.TestCase):
             self.assertEqual(blind_data["items"][0]["exam_id"], "gas-practical")
             vb._assert_no_blind_leak(blind_data)
 
+    def test_official_past_metadata_and_duplicate_round_number_blocked(self) -> None:
+        data = copy.deepcopy(self.base_data)
+        q1 = data["questions"][0]
+        q1["source_type"] = "official_past"
+        q1["past_exam"] = {"exam_round": 73, "question_number": 1, "exam_date": "2025-02-08"}
+        issues_ok = vb.validate_bank(data, check_date=dt.date(2026, 12, 23))
+        self.assertEqual([i for i in issues_ok if i.severity == "ERROR"], [])
+
+        # Duplicate (exam_id, exam_round, question_number) must fail with DUPLICATE_PAST_EXAM_NUMBER
+        q_dup = copy.deepcopy(q1)
+        q_dup["id"] = "SH-000002"
+        q_dup["similarity_group_id"] = "SIM-OTHER"
+        q_dup["stem"] = "전혀 다른 발문의 동일 회차·동일 번호 중복 테스트"
+        data["questions"].append(q_dup)
+        issues_dup = vb.validate_bank(data, check_date=dt.date(2026, 12, 23))
+        err_codes = {i.code for i in issues_dup if i.severity == "ERROR"}
+        self.assertIn("DUPLICATE_PAST_EXAM_NUMBER", err_codes)
+
 
 if __name__ == "__main__":
     unittest.main()

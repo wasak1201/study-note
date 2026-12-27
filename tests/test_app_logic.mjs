@@ -12,9 +12,27 @@ import {
   msUntilNextKstMidnight,
 } from "../app/js/constants.js";
 import { checkQuestionEligibility } from "../app/js/guard.js";
-import { buildTodayTenIds, computeStudyStats, partitionQuestionsByGuard } from "../app/js/engine.js";
+import {
+  buildMasteryExportJson,
+  buildTodayTenIds,
+  computeMasterySummary,
+  computeStudyStats,
+  partitionQuestionsByGuard,
+} from "../app/js/engine.js";
+import { validatePackTypeAndContents } from "../app/js/db.js";
 import { buildBackupJson, computeIntegrityHash, validateBackupPayload } from "../app/js/backup.js";
 import { renderMathBlockHtml } from "../app/js/math_renderer.js";
+import {
+  groupPastQuestionsByRound,
+  validateAndBuildPastQuestion,
+} from "../app/js/past_exam.js";
+import {
+  buildVerifiedConceptCatalog,
+  filterConcepts,
+  getExamConceptCollections,
+  renderConceptVisualHtml,
+  renderKoreanDiffHtml,
+} from "../app/js/concepts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -309,4 +327,415 @@ test("Today-10 builder, stats streak, and offline math fraction fallback work", 
   });
   assert.match(html, /class="math-frac"/);
   assert.match(html, /괄호식: V = \(n \* R \* T\) \/ P/);
+});
+
+test("Official past registration works from 0 questions, blocks duplicates & unapproved items, and sorts rounds", () => {
+  const baseInput = {
+    examId: "kh-advanced",
+    examRound: 73,
+    questionNumber: 2,
+    examDate: "2025-02-08",
+    unitId: "kh_goryeo",
+    sourceOrg: "국사편찬위원회",
+    sourceRef: "제73회 한국사능력검정시험 심화 공식 문제지·최종 정답표",
+    stem: "[가상 테스트] 다음 고려 정책을 실시한 국왕으로 옳은 것은?",
+    stimulusBox: "노비안검법과 과거제를 시행하여 왕권을 강화하였다.",
+    choices: { A: "태조", B: "광종", C: "성종", D: "현종", E: "공민왕" },
+    correctChoiceId: "B",
+    difficulty: 2,
+    explanationCore: "노비안검법과 과거제 시행은 고려 광종의 대표 업적이다.",
+    explanationDetail: "광종은 호족 세력을 약화시키고 신진 관료를 등용하였다.",
+    memoryTip: "광종 = 노비안검법 + 과거제",
+    conceptIds: "KH-CONCEPT-GWANGJONG",
+    confirmSource: false,
+    confirmRights: false,
+  };
+
+  // 1. First registration from 0 questions without confirmations -> needs_review (blocked by Hard Guard)
+  const unapprovedRes = validateAndBuildPastQuestion(baseInput, {
+    existingQuestions: [],
+    todayKst: "2026-12-24",
+    nowIso: "2026-12-24T07:00:00+09:00",
+  });
+  assert.equal(unapprovedRes.ok, true);
+  assert.equal(unapprovedRes.approved, false);
+  assert.equal(unapprovedRes.question.source_type, "official_past");
+  assert.equal(unapprovedRes.question.status, "needs_review");
+
+  const emptyGuardCtx = {
+    todayKst: "2026-12-24",
+    tombstoneMeta: { generation: 0, pc_confirmed: true, by_exam: {} },
+    targetStandardsByExam: new Map([["kh-advanced", "KH-ADV-2026"]]),
+  };
+  assert.equal(checkQuestionEligibility(unapprovedRes.question, emptyGuardCtx).code, "NOT_VERIFIED");
+
+  // 2. Duplicate (exam_id, exam_round, question_number) rejected
+  const dupRes = validateAndBuildPastQuestion(baseInput, {
+    existingQuestions: [unapprovedRes.question],
+    todayKst: "2026-12-24",
+  });
+  assert.equal(dupRes.ok, false);
+  assert.match(dupRes.error, /이미 등록된 기출/);
+
+  // 3. Forbidden marker blocks approval even when checkboxes are checked
+  const badMarkerRes = validateAndBuildPastQuestion(
+    { ...baseInput, questionNumber: 1, explanationCore: "확인 필요 메모", confirmSource: true, confirmRights: true },
+    { existingQuestions: [unapprovedRes.question], todayKst: "2026-12-24" }
+  );
+  assert.equal(badMarkerRes.ok, false);
+  assert.match(badMarkerRes.error, /확인 필요/);
+
+  // 4. Approved registration passes Hard Guard; editing approved item bumps revision to 2
+  const approvedQ1 = validateAndBuildPastQuestion(
+    { ...baseInput, questionNumber: 1, confirmSource: true, confirmRights: true },
+    { existingQuestions: [unapprovedRes.question], todayKst: "2026-12-24", nowIso: "2026-12-24T07:05:00+09:00" }
+  );
+  assert.equal(approvedQ1.ok, true);
+  assert.equal(approvedQ1.approved, true);
+  assert.equal(checkQuestionEligibility(approvedQ1.question, emptyGuardCtx).eligible, true);
+
+  const editedQ1 = validateAndBuildPastQuestion(
+    { ...baseInput, questionNumber: 1, explanationCore: "보강된 광종 핵심 근거.", confirmSource: true, confirmRights: true },
+    { existingQuestions: [unapprovedRes.question, approvedQ1.question], existingQuestion: approvedQ1.question, todayKst: "2026-12-24" }
+  );
+  assert.equal(editedQ1.ok, true);
+  assert.equal(editedQ1.question.id, approvedQ1.question.id);
+  assert.equal(editedQ1.question.revision, 2);
+
+  // 5. Restricted exam cannot register official_past directly
+  const restrictedRes = validateAndBuildPastQuestion({ ...baseInput, examId: "kbs-korean" }, { existingQuestions: [] });
+  assert.equal(restrictedRes.ok, false);
+
+  // 6. Round grouping separates official_past from original_theory and sorts by round desc / number asc
+  const snap = makeSnapshot(pilotBank);
+  snap.questions.push(
+    { ...unapprovedRes.question, _pack_id: "user-past-kh-advanced", _pack_version: "1.0.0" },
+    { ...editedQ1.question, _pack_id: "user-past-kh-advanced", _pack_version: "1.0.0" }
+  );
+  const rounds = groupPastQuestionsByRound(snap, "kh-advanced", "2026-12-24");
+  assert.equal(rounds.length, 1);
+  assert.equal(rounds[0].examRound, 73);
+  assert.equal(rounds[0].items.map((i) => i.questionNumber).join(","), "1,2");
+  assert.equal(rounds[0].eligible.length, 1);
+  assert.equal(rounds[0].blocked.length, 1);
+  assert.equal(rounds[0].blocked[0].guard.code, "NOT_VERIFIED");
+});
+
+test("Concept book hides tombstoned/reported items, renders exam visuals, searches, and preserves concept_state in backup", async () => {
+  const snap = makeSnapshot(sampleBank);
+  const catalog = buildVerifiedConceptCatalog(snap, "2026-12-24");
+  assert.equal(catalog.concepts.length, 3);
+
+  // Visuals for all 3 exams
+  const khConcept = catalog.conceptMap.get("KH-CONCEPT-SEJONG-SAMPLE");
+  const kbsConcept = catalog.conceptMap.get("KBS-CONCEPT-ORTHO-SAMPLE");
+  const gasConcept = catalog.conceptMap.get("GAS-CONCEPT-IDEAL-GAS-SAMPLE");
+  assert.ok(khConcept && kbsConcept && gasConcept);
+
+  const khHtml = renderConceptVisualHtml(khConcept);
+  assert.match(khHtml, /v-flow/);
+  assert.match(khHtml, /responsive-card-table/);
+
+  const diff = renderKoreanDiffHtml("안 돼요", "안돼요");
+  assert.match(diff.wrongHtml, /kdiff-space/);
+  assert.match(diff.wrongHtml, /∨/);
+
+  const gasHtml = renderConceptVisualHtml(gasConcept);
+  assert.match(gasHtml, /<svg/);
+  assert.match(gasHtml, /data-zoom-svg-concept/);
+  assert.match(gasHtml, /diagram-alt/);
+  assert.match(gasHtml, /math-frac/);
+  assert.match(gasHtml, /STEP 1/);
+
+  // Tombstoning or reporting a backing question automatically hides the concept
+  const retractedSnap = makeSnapshot(sampleBank, {
+    tombstoneKeys: new Set(["SH-000001::1"]),
+    progressMap: new Map([
+      [
+        "SK-000001",
+        {
+          question_id: "SK-000001",
+          reports_by_revision: {
+            "1": { report_id: "r1", question_id: "SK-000001", revision: 1, reason: "typo_or_unclear", reported_at: "2026-12-24T07:00:00+09:00", resolved: false },
+          },
+        },
+      ],
+    ]),
+  });
+  const retractedCatalog = buildVerifiedConceptCatalog(retractedSnap, "2026-12-24");
+  assert.equal(retractedCatalog.conceptMap.has("KH-CONCEPT-SEJONG-SAMPLE"), false);
+  assert.equal(retractedCatalog.conceptMap.has("KBS-CONCEPT-ORTHO-SAMPLE"), false);
+  assert.equal(retractedCatalog.conceptMap.has("GAS-CONCEPT-IDEAL-GAS-SAMPLE"), true);
+
+  // Collection & integrated search (including personal memo)
+  const notesMap = {
+    "GAS-CONCEPT-IDEAL-GAS-SAMPLE": { favorite: true, completed: true, highlighted: true, memo: "절대온도 켈빈 환산 필수" },
+  };
+  assert.equal(filterConcepts(catalog.concepts, { collection: "formula", notesMap }).length, 1);
+  assert.equal(filterConcepts(catalog.concepts, { collection: "favorite", notesMap }).length, 1);
+  assert.equal(filterConcepts(catalog.concepts, { query: "켈빈 환산", notesMap }).length, 1);
+
+  // Backup preserves concept_state and validates checksum
+  const snapWithConceptState = makeSnapshot(sampleBank, {
+    settings: {
+      concept_state: {
+        viewMode: "summary",
+        lastConceptId: "GAS-CONCEPT-IDEAL-GAS-SAMPLE",
+        lastExamId: "gas-practical",
+        notes: notesMap,
+      },
+    },
+  });
+  const backup = await buildBackupJson(snapWithConceptState);
+  assert.equal(backup.concept_state.lastConceptId, "GAS-CONCEPT-IDEAL-GAS-SAMPLE");
+  const validBackup = await validateBackupPayload(JSON.stringify(backup), snapWithConceptState);
+  assert.equal(validBackup.valid, true);
+});
+
+test("3-level mastery summary, custom mastery notes JSON export, and stored textbook concepts work", async () => {
+  const storedConcept = {
+    concept_id: "KH-P02-C05-S01",
+    exam_id: "kh-advanced",
+    unit_id: "kh_joseon_early",
+    part_label: "Part 02 · 고대",
+    priority: "core",
+    title: "05. 고대 — 백제와 신라의 발전",
+    short_summary: "진흥왕은 한강 유역을 차지하고 순수비를 세웠으며 대가야를 정복하였다.",
+    detail: "화랑도 국가 조직 개편 및 영토 확장.",
+    references: [{ org: "국사편찬위원회", doc_title: "우리역사넷", section_or_page: "삼국의 발전", checked_at: "2026-12-27" }],
+    status: "verified",
+    human_checked: true,
+  };
+  const unverifiedConcept = {
+    concept_id: "KH-P02-C05-UNV",
+    exam_id: "kh-advanced",
+    unit_id: "kh_joseon_early",
+    title: "미검증 초안",
+    short_summary: "노출 금지",
+    status: "needs_review",
+    human_checked: false,
+  };
+
+  const bankCopy = structuredClone(sampleBank);
+  bankCopy.questions[0].concept_ids = ["KH-P02-C05-S01"];
+  bankCopy.questions[0].priority = "core";
+
+  const progList = [
+    {
+      question_id: "SH-000001",
+      exam_id: "kh-advanced",
+      unit_id: "kh_joseon_early",
+      attempts: 1,
+      correct_count: 0,
+      wrong_count: 1,
+      unresolved: true,
+      mastery: "unknown",
+      mastery_updated_at: "2026-12-27T14:30:00+09:00",
+    },
+    {
+      question_id: "SK-000001",
+      exam_id: "kbs-korean",
+      unit_id: "kbs_orthography",
+      attempts: 1,
+      correct_count: 1,
+      wrong_count: 0,
+      unresolved: false,
+      mastery: "unsure",
+      mastery_updated_at: "2026-12-27T14:31:00+09:00",
+    },
+    {
+      question_id: "SG-000001",
+      exam_id: "gas-practical",
+      unit_id: "gas_calc",
+      attempts: 2,
+      correct_count: 2,
+      wrong_count: 0,
+      unresolved: false,
+      mastery: "known",
+      mastery_updated_at: "2026-12-27T14:32:00+09:00",
+    },
+  ];
+
+  const snap = makeSnapshot(bankCopy, {
+    concepts: [storedConcept, unverifiedConcept],
+    storedConceptMap: new Map([
+      [storedConcept.concept_id, storedConcept],
+      [unverifiedConcept.concept_id, unverifiedConcept],
+    ]),
+    progressList: progList,
+    progressMap: new Map(progList.map((p) => [p.question_id, p])),
+  });
+
+  // Stored verified concept appears & links to top-level q.concept_ids; unverified concept is hidden
+  const catalog = buildVerifiedConceptCatalog(snap, "2026-12-23");
+  assert.equal(catalog.conceptMap.has("KH-P02-C05-S01"), true);
+  assert.equal(catalog.conceptMap.has("KH-P02-C05-UNV"), false);
+  assert.ok(catalog.conceptMap.get("KH-P02-C05-S01").linkedQuestionIds.includes("SH-000001"));
+
+  // Mastery summary counts
+  const summary = computeMasterySummary(snap, null);
+  assert.deepEqual(summary, { known: 1, unsure: 1, unknown: 1, total: 3 });
+
+  // Custom mastery notes JSON export contains only unknown + unsure (unknown sorted first)
+  const exported = buildMasteryExportJson(snap, null, "2026-12-23");
+  assert.equal(exported.counts.unknown, 1);
+  assert.equal(exported.counts.unsure, 1);
+  assert.equal(exported.counts.total, 2);
+  assert.equal(exported.counts.excluded_blocked, 0);
+  assert.equal(exported.items[0].question_id, "SH-000001");
+  assert.equal(exported.items[0].mastery, "unknown");
+  assert.ok(exported.items[0].concept_ids.includes("KH-P02-C05-S01"));
+
+  // Backup round-trip preserves mastery fields without validation errors
+  const backup = await buildBackupJson(snap);
+  const valid = await validateBackupPayload(JSON.stringify(backup), snap);
+  assert.equal(valid.valid, true);
+  assert.equal(backup.study_progress[0].mastery, "unknown");
+});
+
+test("Step 4 regression #1: buildMasteryExportJson enforces checkQuestionEligibility and preserves learning records", () => {
+  const bankCopy = structuredClone(sampleBank);
+  const progList = [
+    {
+      question_id: "SH-000001", // will be tombstoned
+      exam_id: "kh-advanced",
+      unit_id: "kh_joseon_early",
+      attempts: 2,
+      correct_count: 0,
+      wrong_count: 2,
+      unresolved: true,
+      mastery: "unknown",
+    },
+    {
+      question_id: "SK-000001", // will be locally reported
+      exam_id: "kbs-korean",
+      unit_id: "kbs_orthography",
+      attempts: 1,
+      correct_count: 0,
+      wrong_count: 1,
+      unresolved: true,
+      mastery: "unsure",
+      reports_by_revision: {
+        "1": {
+          report_id: "rep-k1",
+          question_id: "SK-000001",
+          revision: 1,
+          reason: "answer_suspect",
+          reported_at: "2026-12-27T10:00:00+09:00",
+          resolved: false,
+        },
+      },
+    },
+    {
+      question_id: "SG-000001", // eligible!
+      exam_id: "gas-practical",
+      unit_id: "gas_calc",
+      attempts: 1,
+      correct_count: 0,
+      wrong_count: 1,
+      unresolved: true,
+      mastery: "unknown",
+    },
+    {
+      question_id: "MISSING-Q-999", // source question absent from snapshot
+      exam_id: "kh-advanced",
+      unit_id: "kh_joseon_early",
+      attempts: 1,
+      correct_count: 0,
+      wrong_count: 1,
+      unresolved: true,
+      mastery: "unknown",
+    },
+  ];
+  const snap = makeSnapshot(bankCopy, {
+    tombstoneKeys: new Set(["SH-000001::1"]),
+    progressList: progList,
+    progressMap: new Map(progList.map((p) => [p.question_id, p])),
+  });
+
+  const exported = buildMasteryExportJson(snap, null, "2026-12-23");
+  assert.equal(exported.counts.total, 1);
+  assert.equal(exported.counts.excluded_blocked, 3);
+  assert.deepEqual(exported.items.map((i) => i.question_id), ["SG-000001"]);
+  // Learning progress list remains completely intact
+  assert.equal(snap.progressList.length, 4);
+
+  // Past KST review_due_date also blocks SG-000001 from export
+  const expiredExport = buildMasteryExportJson(snap, null, "2027-07-01");
+  assert.equal(expiredExport.counts.total, 0);
+  assert.equal(expiredExport.counts.excluded_blocked, 4);
+});
+
+test("Step 4 regression #2: validatePackTypeAndContents enforces 3-pack content match, legacy inference, and blocks cross-type overwrite", () => {
+  const q1 = [{ id: "Q-1" }];
+  const c1 = [{ concept_id: "C-1" }];
+
+  // Valid declared types
+  assert.equal(validatePackTypeAndContents({ manifest: { pack_type: "full" }, questions: q1, concepts: c1, expectedPackType: "full" }), "full");
+  assert.equal(validatePackTypeAndContents({ manifest: { pack_type: "questions" }, questions: q1, concepts: [], expectedPackType: "questions" }), "questions");
+  assert.equal(validatePackTypeAndContents({ manifest: { pack_type: "textbook" }, questions: [], concepts: c1, expectedPackType: "textbook" }), "textbook");
+
+  // Legacy pack without pack_type keeps content-based inference
+  assert.equal(validatePackTypeAndContents({ manifest: {}, questions: q1, concepts: [] }), "questions");
+  assert.equal(validatePackTypeAndContents({ manifest: {}, questions: [], concepts: c1 }), "textbook");
+  assert.equal(validatePackTypeAndContents({ manifest: {}, questions: q1, concepts: c1 }), "full");
+  assert.throws(() => validatePackTypeAndContents({ manifest: {}, questions: [], concepts: [] }), /비어 있는/);
+
+  // Declared pack_type vs actual payload mismatches MUST throw before DB write
+  assert.throws(() => validatePackTypeAndContents({ manifest: { pack_type: "full" }, questions: q1, concepts: [] }), /전체 통합본 팩/);
+  assert.throws(() => validatePackTypeAndContents({ manifest: { pack_type: "full" }, questions: [], concepts: c1 }), /전체 통합본 팩/);
+  assert.throws(() => validatePackTypeAndContents({ manifest: { pack_type: "questions" }, questions: q1, concepts: c1 }), /문제 팩/);
+  assert.throws(() => validatePackTypeAndContents({ manifest: { pack_type: "textbook" }, questions: q1, concepts: c1 }), /기본서 팩/);
+
+  // Same pack_id cross-type overwrite MUST throw (prevents wiping concepts on full -> questions update)
+  assert.throws(
+    () =>
+      validatePackTypeAndContents({
+        manifest: { pack_type: "questions" },
+        questions: q1,
+        concepts: [],
+        existingPack: { pack_id: "kh-pack", pack_type: "full", question_count: 10, concept_count: 5 },
+      }),
+    /유형 충돌/
+  );
+});
+
+test("Exam-tailored concept collections exclude irrelevant categories per certification", () => {
+  const khKeys = getExamConceptCollections("kh-advanced").map(([k]) => k);
+  assert.ok(khKeys.includes("timeline"));
+  assert.ok(khKeys.includes("table"));
+  assert.ok(!khKeys.includes("formula"));
+
+  const kbsKeys = getExamConceptCollections("kbs-korean").map(([k]) => k);
+  assert.ok(kbsKeys.includes("korean_diff"));
+  assert.ok(!kbsKeys.includes("formula"));
+  assert.ok(!kbsKeys.includes("timeline"));
+
+  const gasKeys = getExamConceptCollections("gas-practical").map(([k]) => k);
+  assert.ok(gasKeys.includes("formula"));
+  assert.ok(gasKeys.includes("diagram"));
+  assert.ok(!gasKeys.includes("timeline"));
+
+  const kbsPairConcept = {
+    concept_id: "KBS-P01-DIFF-01",
+    exam_id: "kbs-korean",
+    unit_id: "kbs_orthography",
+    title: "안 돼요 vs 안돼요 띄어쓰기",
+    short_summary: "'안'은 부사이므로 뒤의 용언과 띄어 쓴다.",
+    korean_pairs: [{ wrong: "안돼요", right: "안 돼요" }],
+    status: "verified",
+    human_checked: true,
+    verification: {
+      human_checked: true,
+      approved_at: "2026-12-24T10:00:00+09:00",
+    },
+  };
+  const snap = makeSnapshot(sampleBank, {
+    concepts: [kbsPairConcept],
+    storedConceptMap: new Map([[kbsPairConcept.concept_id, kbsPairConcept]]),
+  });
+  const catalog = buildVerifiedConceptCatalog(snap, "2026-12-24");
+  assert.equal(filterConcepts(catalog.concepts, { collection: "table" }).length, 1);
+  assert.equal(filterConcepts(catalog.concepts, { collection: "korean_diff" }).length, 1);
+  assert.equal(filterConcepts(catalog.concepts, { collection: "diagram" }).length, 1);
 });

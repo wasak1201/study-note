@@ -3,47 +3,106 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#1f4b7a" />
+  <meta name="theme-color" content="#F7F8FA" id="meta-theme-color" />
   <title>합격노트 (StudyNote)</title>
   <link rel="manifest" href="./manifest.webmanifest" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon-192.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./styles/main.css" />
 </head>
 <body data-font-scale="2" data-theme="light">
   <div id="app" class="app-shell">
     <!-- Top Header -->
     <header id="top-bar" class="top-bar">
-      <div class="top-bar-left">
-        <button id="btn-back" class="icon-btn hidden" type="button" aria-label="뒤로가기">←</button>
-        <h1 id="header-title" class="header-title">합격노트</h1>
+      <div class="top-bar-inner">
+        <div class="top-bar-left">
+          <button id="btn-back" class="icon-btn-ghost hidden" type="button" aria-label="뒤로가기">
+            <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-arrow-left"/></svg>
+          </button>
+          <h1 id="header-title" class="header-title">합격노트</h1>
+          <button id="btn-header-jump" class="jump-trigger hidden" type="button" aria-label="항목 빠른 이동">
+            <span id="header-jump-text">1 / 10</span>
+            <svg class="ico ico-sm" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-chevron-down"/></svg>
+          </button>
+          <span id="streak-pill" class="streak-pill hidden" title="연속 학습일">연속 0일</span>
+        </div>
+        <div class="top-bar-right">
+          <div id="quiz-top-actions" class="quiz-top-actions hidden">
+            <span id="quiz-timer-pill" class="timer-pill hidden"></span>
+            <span id="quiz-counter-pill" class="counter-pill hidden">1 / 10</span>
+            <button id="btn-top-fav" class="icon-btn-ghost" type="button" aria-label="즐겨찾기"></button>
+            <button id="btn-top-report" class="icon-btn-ghost" type="button" aria-label="오류 신고">
+              <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-flag"/></svg>
+            </button>
+          </div>
+          <span id="offline-badge" class="status-pill" title="오프라인 준비 상태">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="offline-badge-text">확인 중</span>
+          </span>
+          <button id="btn-open-settings" class="icon-btn-ghost" type="button" aria-label="설정 열기">
+            <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-settings"/></svg>
+          </button>
+        </div>
       </div>
-      <div class="top-bar-right">
-        <span id="offline-badge" class="status-pill" title="오프라인 준비 상태">확인 중</span>
+      <div id="quiz-progress-track" class="top-progress-track hidden" aria-hidden="true">
+        <div id="quiz-progress-fill" class="top-progress-fill" style="width:0%;"></div>
       </div>
     </header>
 
     <!-- Main Scrollable Content -->
     <main id="main-content" class="main-content" aria-live="polite"></main>
 
-    <!-- Bottom 4-Tab Navigation (No Empty Tabs) -->
+    <!-- Fixed Bottom Action Bar (Quiz & Textbook Mode) -->
+    <div id="quiz-bottom-bar" class="quiz-bottom-bar hidden"></div>
+
+    <!-- Bottom 5-Tab Navigation (홈 / 개념서 / 문제 / 복습 / 통계) -->
     <nav id="bottom-nav" class="bottom-nav" aria-label="주요 메뉴">
       <button class="nav-btn active" data-tab="home" type="button">
-        <span class="nav-icon" aria-hidden="true">⌂</span>
+        <span class="nav-icon" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-home"/></svg>
+        </span>
         <span class="nav-label">홈</span>
       </button>
+      <button class="nav-btn" data-tab="concepts" type="button">
+        <span class="nav-icon" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-book-open"/></svg>
+        </span>
+        <span class="nav-label">개념서</span>
+      </button>
       <button class="nav-btn" data-tab="study" type="button">
-        <span class="nav-icon" aria-hidden="true">✎</span>
-        <span class="nav-label">학습</span>
+        <span class="nav-icon" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-clipboard-check"/></svg>
+        </span>
+        <span class="nav-label">문제</span>
       </button>
       <button class="nav-btn" data-tab="review" type="button">
-        <span class="nav-icon" aria-hidden="true">↻</span>
+        <span class="nav-icon" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-refresh"/></svg>
+        </span>
         <span class="nav-label">복습</span>
       </button>
       <button class="nav-btn" data-tab="stats" type="button">
-        <span class="nav-icon" aria-hidden="true">▤</span>
-        <span class="nav-label">통계·관리</span>
+        <span class="nav-icon" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-bar-chart"/></svg>
+        </span>
+        <span class="nav-label">통계</span>
       </button>
     </nav>
+  </div>
+
+  <!-- Offline Printable PDF Sheet (Custom Memorization Notes) -->
+  <div id="print-sheet" class="print-sheet" aria-hidden="true"></div>
+
+  <!-- Jump Picker Modal (Quiz 7/10 ▾ & Textbook Chapter ▾) -->
+  <div id="jump-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="빠른 이동">
+    <div class="modal-backdrop" data-close-modal="jump-modal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <span id="jump-modal-title" class="modal-title">빠른 이동</span>
+        <button class="icon-btn-ghost" type="button" data-close-modal="jump-modal" aria-label="닫기">✕</button>
+      </div>
+      <div id="jump-modal-body" class="modal-body"></div>
+    </div>
   </div>
 
   <!-- Toast Banner -->
@@ -55,11 +114,121 @@
     <div class="modal-card modal-image-card">
       <div class="modal-header">
         <span id="image-modal-caption" class="modal-title">자료 확대</span>
-        <button class="icon-btn" type="button" data-close-modal="image-modal" aria-label="닫기">✕</button>
+        <button class="icon-btn-ghost" type="button" data-close-modal="image-modal" aria-label="닫기">✕</button>
       </div>
       <div class="modal-image-body">
         <img id="image-modal-img" src="" alt="" />
+        <div id="image-modal-svg" class="modal-svg-wrap hidden"></div>
+        <p id="image-modal-alt" class="diagram-alt hidden"></p>
       </div>
+    </div>
+  </div>
+
+  <!-- Official Past Exam Registration / Edit Modal -->
+  <div id="past-exam-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="기출문제 등록">
+    <div class="modal-backdrop" data-close-modal="past-exam-modal"></div>
+    <div class="modal-card modal-tall">
+      <div class="modal-header">
+        <span id="past-modal-title" class="modal-title">공식 기출문제 등록</span>
+        <button class="icon-btn-ghost" type="button" data-close-modal="past-exam-modal" aria-label="닫기">✕</button>
+      </div>
+      <form id="past-exam-form" class="modal-body">
+        <p class="helper-text" id="past-modal-exam-note">
+          개인 학습용 공식 기출(<code>official_past</code>)을 기기 로컬에 저장합니다. 같은 회차·같은 번호는 중복 등록할 수 없습니다.
+        </p>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="past-round">회차 (숫자)</label>
+            <input id="past-round" class="text-input" type="number" min="1" max="9999" required placeholder="예: 73" />
+          </div>
+          <div>
+            <label class="field-label" for="past-number">원문 문항 번호</label>
+            <input id="past-number" class="text-input" type="number" min="1" max="999" required placeholder="예: 1" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="past-date">시행일 (선택)</label>
+            <input id="past-date" class="text-input" type="text" placeholder="YYYY-MM-DD" />
+          </div>
+          <div>
+            <label class="field-label" for="past-unit">단원 분류</label>
+            <select id="past-unit" class="select-input"></select>
+          </div>
+        </div>
+        <label class="field-label" for="past-org">공식 출처 기관</label>
+        <input id="past-org" class="text-input" type="text" required placeholder="예: 국사편찬위원회" />
+        <label class="field-label" for="past-source-ref">공식 출처 / 원문 위치</label>
+        <input id="past-source-ref" class="text-input" type="text" required placeholder="예: 제73회 한국사능력검정시험 심화 문제지·최종 정답표" />
+
+        <label class="field-label" for="past-stem">문제 본문 (발문)</label>
+        <textarea id="past-stem" class="text-input" rows="2" required placeholder="예: (가) 국가에 대한 설명으로 옳은 것은?"></textarea>
+
+        <label class="field-label" for="past-stimulus">사료 · 제시문 (선택)</label>
+        <textarea id="past-stimulus" class="text-input" rows="3" placeholder="사료 또는 자료 내용을 입력하세요."></textarea>
+
+        <label class="field-label">5지선다 보기 (A~E)</label>
+        <div class="past-choices-grid">
+          <input id="past-choice-A" class="text-input" type="text" required placeholder="A (①) 보기 내용" />
+          <input id="past-choice-B" class="text-input" type="text" required placeholder="B (②) 보기 내용" />
+          <input id="past-choice-C" class="text-input" type="text" required placeholder="C (③) 보기 내용" />
+          <input id="past-choice-D" class="text-input" type="text" required placeholder="D (④) 보기 내용" />
+          <input id="past-choice-E" class="text-input" type="text" required placeholder="E (⑤) 보기 내용" />
+        </div>
+
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="past-correct">정답 보기</label>
+            <select id="past-correct" class="select-input" required>
+              <option value="A">A (①)</option>
+              <option value="B">B (②)</option>
+              <option value="C">C (③)</option>
+              <option value="D">D (④)</option>
+              <option value="E">E (⑤)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="past-difficulty">난이도</label>
+            <select id="past-difficulty" class="select-input">
+              <option value="1">기초</option>
+              <option value="2" selected>적용</option>
+              <option value="3">복합</option>
+            </select>
+          </div>
+        </div>
+
+        <label class="field-label" for="past-exp-core">핵심 정답 근거 (해설)</label>
+        <textarea id="past-exp-core" class="text-input" rows="3" required placeholder="정답의 핵심 근거를 1~3줄로 입력하세요."></textarea>
+
+        <label class="field-label" for="past-exp-detail">상세 해설 (선택)</label>
+        <textarea id="past-exp-detail" class="text-input" rows="2" placeholder="배경 이론이나 오답 비교 메모 (선택)"></textarea>
+
+        <label class="field-label" for="past-memory-tip">암기 포인트 (선택)</label>
+        <input id="past-memory-tip" class="text-input" type="text" placeholder="예: 핵심 키워드 요약" />
+
+        <label class="field-label" for="past-concept-ids">연결 개념 ID (선택, 쉼표 구분)</label>
+        <input id="past-concept-ids" class="text-input" type="text" placeholder="예: KH-CONCEPT-GWANGJONG" />
+
+        <div class="past-confirm-box">
+          <div class="past-confirm-title">검증 및 권리 확인 (모두 체크 시에만 출제 승인)</div>
+          <label class="keyword-item">
+            <input id="past-confirm-source" type="checkbox" />
+            <span>공식 기출 원문과 최종 정답표를 직접 대조 확인했습니다.</span>
+          </label>
+          <label class="keyword-item">
+            <input id="past-confirm-rights" type="checkbox" />
+            <span>개인 학습용 이용 조건 및 권리 범위를 직접 확인했습니다.</span>
+          </label>
+          <p class="helper-text" style="margin:6px 0 0;">
+            체크하지 않고 저장하면 <strong>미승인(검토 대기)</strong> 상태로 등록되어 학습 출제가 자동 차단됩니다.
+          </p>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal="past-exam-modal">취소</button>
+          <button type="submit" id="btn-save-past-exam" class="btn btn-primary">저장하기</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -68,11 +237,11 @@
     <div class="modal-backdrop" data-close-modal="report-modal"></div>
     <div class="modal-card">
       <div class="modal-header">
-        <span class="modal-title">문제 오류 신고 (즉시 숨김)</span>
-        <button class="icon-btn" type="button" data-close-modal="report-modal" aria-label="닫기">✕</button>
+        <span class="modal-title">문제 오류 신고</span>
+        <button class="icon-btn-ghost" type="button" data-close-modal="report-modal" aria-label="닫기">✕</button>
       </div>
       <form id="report-form" class="modal-body">
-        <p class="helper-text">신고된 문항은 이 기기에서 즉시 출제가 차단되며, 백업 JSON에 기록되어 PC에서 수정할 수 있습니다.</p>
+        <p class="helper-text">신고된 문항 판은 이 기기에서 즉시 출제가 차단되며, 백업 JSON에 기록되어 PC에서 수정할 수 있습니다.</p>
         <label class="field-label" for="report-reason">오류 유형</label>
         <select id="report-reason" class="select-input" required>
           <option value="answer_suspect">정답 의심 / 복수 정답</option>
@@ -96,7 +265,7 @@
     <div class="modal-card">
       <div class="modal-header">
         <span class="modal-title">백업 복구 전 무결성 확인</span>
-        <button class="icon-btn" type="button" data-close-modal="restore-modal" aria-label="닫기">✕</button>
+        <button class="icon-btn-ghost" type="button" data-close-modal="restore-modal" aria-label="닫기">✕</button>
       </div>
       <div id="restore-modal-body" class="modal-body"></div>
       <div class="modal-actions modal-footer-pad">

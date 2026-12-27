@@ -32,6 +32,7 @@ VALID_EXAMS = {"kh-advanced", "kbs-korean", "gas-practical"}
 VALID_QUESTION_TYPES = {"mcq", "short", "essay", "calculation", "composite"}
 VALID_SUB_TYPES = {"mcq", "short", "essay", "calculation"}
 VALID_SOURCE_TYPES = {"official_past", "derived_variation", "original_theory", "expected"}
+VALID_PRIORITIES = {"core", "advanced"}
 VALID_STATUSES = {"draft", "needs_review", "verified", "needs_fix", "deprecated"}
 VALID_GRADING_MODES = {"auto_mcq", "self_check", "composite"}
 VALID_RIGHTS = {"own_work", "verified_license", "restricted", "unverified"}
@@ -608,6 +609,7 @@ def validate_bank(
         return issues
 
     seen_qids: set[str] = set()
+    seen_past_keys: dict[tuple[str, int, int], str] = {}
     sim_groups_verified: dict[str, list[str]] = {}
     q_features: list[tuple[str, set[str]]] = []
 
@@ -676,8 +678,70 @@ def validate_bank(
         if not isinstance(diff, int) or isinstance(diff, bool) or diff not in (1, 2, 3):
             issues.append(Issue("ERROR", "INVALID_VALUE", qloc, f"difficulty는 1~3 정수여야 합니다: {diff}"))
 
-        if q.get("source_type") not in VALID_SOURCE_TYPES:
-            issues.append(Issue("ERROR", "INVALID_ENUM", qloc, f"유효하지 않은 source_type: {q.get('source_type')}"))
+        prio = q.get("priority")
+        if prio is not None and prio not in VALID_PRIORITIES:
+            issues.append(Issue("ERROR", "INVALID_ENUM", f"{qloc}.priority", f"유효하지 않은 priority(core|advanced): {prio}"))
+
+        q_cids = q.get("concept_ids")
+        if q_cids is not None:
+            if not isinstance(q_cids, list) or not all(_is_nonempty_str(c) for c in q_cids):
+                issues.append(Issue("ERROR", "INVALID_TYPE", f"{qloc}.concept_ids", "concept_ids는 비어 있지 않은 문자열 배열이어야 합니다."))
+
+        src_type = q.get("source_type")
+        if src_type not in VALID_SOURCE_TYPES:
+            issues.append(Issue("ERROR", "INVALID_ENUM", qloc, f"유효하지 않은 source_type: {src_type}"))
+
+        past_meta = q.get("past_exam")
+        if src_type == "official_past":
+            if not isinstance(past_meta, dict):
+                issues.append(
+                    Issue(
+                        "ERROR",
+                        "PAST_EXAM_META_MISSING",
+                        f"{qloc}.past_exam",
+                        "official_past 문항은 past_exam(exam_round, question_number) 메타데이터가 필요합니다.",
+                    )
+                )
+            else:
+                er = past_meta.get("exam_round")
+                qn = past_meta.get("question_number")
+                ed = past_meta.get("exam_date")
+                if not isinstance(er, int) or isinstance(er, bool) or er < 1:
+                    issues.append(Issue("ERROR", "INVALID_PAST_ROUND", f"{qloc}.past_exam.exam_round", f"exam_round는 1 이상 정수여야 합니다: {er}"))
+                if not isinstance(qn, int) or isinstance(qn, bool) or qn < 1:
+                    issues.append(Issue("ERROR", "INVALID_PAST_NUMBER", f"{qloc}.past_exam.question_number", f"question_number는 1 이상 정수여야 합니다: {qn}"))
+                if ed is not None and _parse_date(ed) is None:
+                    issues.append(Issue("ERROR", "INVALID_DATE", f"{qloc}.past_exam.exam_date", f"exam_date는 YYYY-MM-DD여야 합니다: {ed}"))
+                if (
+                    isinstance(q.get("exam_id"), str)
+                    and isinstance(er, int)
+                    and not isinstance(er, bool)
+                    and er >= 1
+                    and isinstance(qn, int)
+                    and not isinstance(qn, bool)
+                    and qn >= 1
+                ):
+                    pkey = (q["exam_id"], er, qn)
+                    if pkey in seen_past_keys:
+                        issues.append(
+                            Issue(
+                                "ERROR",
+                                "DUPLICATE_PAST_EXAM_NUMBER",
+                                f"{qloc}.past_exam",
+                                f"같은 회차의 같은 문항 번호 중복: {q['exam_id']} 제{er}회 {qn}번 (기존: {seen_past_keys[pkey]})",
+                            )
+                        )
+                    else:
+                        seen_past_keys[pkey] = qlabel
+        elif past_meta is not None:
+            issues.append(
+                Issue(
+                    "ERROR",
+                    "PAST_EXAM_META_UNEXPECTED",
+                    f"{qloc}.past_exam",
+                    f"source_type='{src_type}' 문항에는 past_exam 메타데이터를 넣을 수 없습니다 (official_past 전용).",
+                )
+            )
 
         if not _is_nonempty_str(q.get("stem")):
             issues.append(Issue("ERROR", "MISSING_FIELD", qloc, "stem(문항 본문)이 비어 있습니다."))

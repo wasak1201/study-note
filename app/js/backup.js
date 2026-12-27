@@ -98,7 +98,7 @@ function collectAllReports(progressList) {
 }
 
 function canonicalBackupBody(payload) {
-  return JSON.stringify({
+  const body = {
     backup_version: payload.backup_version,
     app_version: payload.app_version,
     created_at: payload.created_at,
@@ -112,7 +112,11 @@ function canonicalBackupBody(payload) {
     study_progress: payload.study_progress,
     study_logs: payload.study_logs,
     error_reports: payload.error_reports,
-  });
+  };
+  if (payload.concept_state !== undefined) {
+    body.concept_state = payload.concept_state;
+  }
+  return JSON.stringify(body);
 }
 
 export async function buildBackupJson(snapshot) {
@@ -148,6 +152,7 @@ export async function buildBackupJson(snapshot) {
     study_progress: snapshot.progressList,
     study_logs: snapshot.logs,
     error_reports: errorReports,
+    ...(snapshot.settings?.concept_state ? { concept_state: snapshot.settings.concept_state } : {}),
   };
 
   const checksum = await computeIntegrityHash(canonicalBackupBody(payload));
@@ -349,6 +354,27 @@ export async function validateBackupPayload(rawText, currentSnapshot) {
           valid: false,
           error: `active_session.question_revisions['${qid}']는 양의 정수 판번호여야 합니다.`,
         };
+      }
+    }
+  }
+
+  // Validate optional concept_state (favorites, completed flags, highlights, memos, last position)
+  if (payload.concept_state !== undefined && payload.concept_state !== null) {
+    const cs = payload.concept_state;
+    if (!isPlainObject(cs)) {
+      return { valid: false, error: "concept_state는 객체여야 합니다." };
+    }
+    if (cs.notes !== undefined) {
+      if (!isPlainObject(cs.notes)) {
+        return { valid: false, error: "concept_state.notes는 객체여야 합니다." };
+      }
+      for (const [cid, rec] of Object.entries(cs.notes)) {
+        if (!isNonEmptyString(cid) || !isPlainObject(rec)) {
+          return { valid: false, error: `concept_state.notes['${cid}'] 형식이 올바르지 않습니다.` };
+        }
+        if (rec.memo !== undefined && typeof rec.memo !== "string") {
+          return { valid: false, error: `concept_state.notes['${cid}'].memo는 문자열이어야 합니다.` };
+        }
       }
     }
   }

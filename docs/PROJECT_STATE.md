@@ -1,8 +1,8 @@
 # 합격노트(StudyNote) v1.0 — 프로젝트 진행 상태 (PROJECT_STATE)
 
-> **최종 업데이트:** 2026-12-23 (한국 시간)
-> **현재 단계:** Phase 5 진입 준비 완료 — MVP PWA `v1.0.3` · 한국사 시범 10문항 최종 승인(`verified: 10`) 및 문제팩·`tombstones.json` 빌드 완료 · 배포 가이드(`docs/DEPLOY.md`) 작성 완료
-> **구현 상태:** 무빌드 정적 PWA(`app/` v1.0.3), 문제팩 빌더(`tools/build_pack.py`), 한국사 시범 승인 10문항 팩 빌드 완료 · Git 저장소 미초기화(배포 전 최종 커밋 대기)
+> **최종 업데이트:** 2026-12-27 (한국 시간)
+> **현재 단계:** **Track B — Part 01 (`ch01`~`ch03`: 6개념·24문항) 사용자 `verified` 승인 및 3종 팩(`.studynote.zip`) 빌드 완료** · Part 02 (`ch04` 고구려의 발전과 5세기 전성기) 대기
+> **구현 상태:** 무빌드 정적 PWA(`app/` **v1.3.0**, Track A 완료·무수정 유지), 승인 완료 한국사 문항 총 **34문항**(시범 10 + Part 01 24) + 승인 기본서 **6개념** (`dist/packs/kh-part01-{full,questions,textbook}-1.0.0.studynote.zip` 및 `tombstones.json` 로컬 빌드 완료, 기존 배치 1~3 30문항 `needs_review` 보존, 총 64문항 ID 중복 0건)
 
 ---
 
@@ -10,8 +10,23 @@
 
 | 파일 경로 | 상태 | 역할 | 비고 |
 | :--- | :---: | :--- | :--- |
-| `AGENTS.md` | 완료 (초안) | AI 작업 규칙 | `docs/PRD.md` 최종 승인 후 기술 스택·폴더 구조 섹션 업데이트 예정 |
-| `.gitignore` | **보강 완료** | 민감 파일·원자료·개인 팩·백업 Git 제외 규칙 | `data/`, `packs/`, `*.studynote.zip`, `studynote-backup-*.json`, `tombstones.json` 차단 추가 |
+| `AGENTS.md` | **갱신 완료** | AI 작업 규칙 및 3자 역할 분담·토큰 절약 원칙 | 단원별 분리·3종 팩·비공개 `.gitignore`·Allowlist/Diff/Fresh Session 규칙 반영 |
+| `.gitignore` | **보강 완료** | 민감 파일·원자료·개인 학습 자료 Git 제외 규칙 | `notes/`, `textbooks/`, `data/`, `packs/`, `docs/*.diff`, `*.studynote.zip`, `tombstones.json` 차단 |
+| `docs/HANDOFF.md` | **Part 01 완료** | 다중 AI 순차 인계 상태 파일 | Part 01 승인·3종 팩 빌드 완료, 다음 단원 `ch04` 대기 |
+| `textbooks/kh/ch01.json`~`ch03.json` | **승인 완료 (`verified`)** | Track B Part 01 기본서 6개념 (`.gitignore` 제외) | `KH-P01-C01-S01`~`C03-S02`, `approved_at: 2026-12-27T15:45:00+09:00` |
+| `data/questions/kh/ch01_batch01.json`~`ch03_batch01.json` | **승인 완료 (`verified`)** | Track B Part 01 연계 문제 24문항 (`.gitignore` 제외) | `H-000041`~`H-000064`, `validate_bank.py` ERROR 0 / WARNING 0, `part01_merged.json` 통합 |
+| `dist/packs/kh-part01-full-1.0.0.studynote.zip` | **빌드 완료 (로컬)** | Part 01 전체 통합본 팩 (`full`, 32.7KB, `.gitignore` 제외) | 24문항 + 6개념, `guard_test_only: false`, 앱 9대 하드 가드 24/24 + 6/6 통과 확인 |
+| `dist/packs/kh-part01-questions-1.0.0.studynote.zip` | **빌드 완료 (로컬)** | Part 01 문제 팩 (`questions`, 21.3KB, `.gitignore` 제외) | 24문항 단독 (`guard_test_only: false`) |
+| `dist/packs/kh-part01-textbook-1.0.0.studynote.zip` | **빌드 완료 (로컬)** | Part 01 기본서 팩 (`textbook`, 12.7KB, `.gitignore` 제외) | 6개념 단독 (`guard_test_only: false`) |
+| `data/questions/kh/ch03_batch01_blind.json` | **추출 완료 (로컬)** | Codex B-2 독립 블라인드 패킷 (`.gitignore` 제외) | `BLIND-0001`~`BLIND-0008` (262줄, 정답·해설·출처 누출 0건) |
+| `notes/ch03_fact_checklist.md` | **작성 완료 (로컬)** | Codex B-2용 ch03 핵심 팩트 체크리스트 (`.gitignore` 제외) | 25줄 압축 팩트 체크리스트 |
+| `data/questions/kh/ch02_batch01_blind.json` | **추출 완료 (로컬)** | Codex B-2 독립 블라인드 패킷 (`.gitignore` 제외) | `BLIND-0001`~`BLIND-0008` (262줄, 정답·해설·출처 누출 0건) |
+| `notes/ch02_fact_checklist.md` | **작성 완료 (로컬)** | Codex B-2용 ch02 핵심 팩트 체크리스트 (`.gitignore` 제외) | 24줄 압축 팩트 체크리스트 |
+| `docs/DESIGN_SYSTEM.md` | **완료 (신규)** | 4장 시안 기반 디자인 토큰·컴포넌트 명세 (79줄) | `#F7F8FA`/`#FFFFFF`/`#E8ECF0`/`#3157E1`/`#10B981`, 숙지도 3색, Lucide 1.75px 스프라이트 심볼 및 4화면 규칙 (Claude 한도 초과로 Gemini 대행) |
+| `docs/step3.diff` | **생성 완료 (로컬)** | Codex Step 4 토큰 절약용 Diff 패킷 (`.gitignore` 제외) | `app/`, `tools/`, `schema/`, `.gitignore` 전체 diff + 신규 `app/icons/sprite.svg` 포함 (7,717줄, UTF-8) |
+| `docs/TEXTBOOK_GUIDELINES.md` | **완료 (신규)** | 교재 제작 공통 지침 (1인 소장 비공개 기준) | 7단계 우선순위, 2027 유튜브 참고 분기, 공식 1차 교차 확정, 5대 역할 분리, `concept_id` 마커, PDF QA 4종 |
+| `docs/KH_OUTLINE.md` | **완료 (신규)** | 2027 한국사 심화 전체 목차 (Part 01~09, 45단원) | 최태성 40강+주제 특강 5종 뼈대, 불변 `concept_id`·`priority`(`core`/`advanced`) 및 기존 40문항 매핑 |
+| `docs/design_refs/` | **완료 (4/4장)** | UI 개편 참조 시안 이미지 4종 | `01_home.jpg`, `02_quiz.jpg`, `03_textbook.jpg`, `04_settings.jpg` 전체 배치 완료 |
 | `docs/DEPLOY.md` | **완료 (신규)** | `app/` 전용 GitHub Pages 배포 및 Android 설치 가이드 | Actions `path: ./app` 배포 및 푸시 전 보안 점검 절차 정리 |
 | `docs/MVP_FIX_LOG.md` | 완료 | MVP 코드 감사 13건 + 재확인 5건 수정 이력 | `v1.0.3` 최종 반영 완료 |
 | `PLAN_antigravity.md` | 완료 (보존) | Gemini(Antigravity) Phase 1 독립 기획안 | 비교 기록용 원본 유지 |
@@ -29,28 +44,34 @@
 | `data/pilot/kh_blind_result.json` | 완료 | Codex 블라인드 독립 풀이 결과 (10문항) | 정답 10/10 일치, `BLIND-0008` 중의적표현 1건 지적 |
 | `data/pilot/kh_compare_report.md` | **완료 (신규)** | 초안 ↔ 블라인드 결과 대조 리포트 | 10문항 대조표 및 `H-000008` 수정 내역 기록 |
 | `data/pilot/kh_recheck_blind.json` | 완료 | `H-000008` rev.2 단독 재블라인드 검증 파일 | `--only-ids H-000008` 추출, 정답·해설 누출 0건 |
-| `tools/build_pack.py` | **완료 (신규)** | 검증 통과 문항 전용 `.studynote.zip` 문제팩 빌더 | `validate_bank` 선실행, 미검증 차단(`--include-unverified-guard-test` 테스트 전용 분리) |
-| `app/index.html` | **완료 (신규)** | 무빌드 정적 PWA 앱 셸 (360px 기준, 하단 4탭) | 홈·학습·복습·통계/관리 + 이미지 확대·오류 신고·백업 복구 모달 |
-| `app/manifest.webmanifest` | **완료 (신규)** | PWA 설치 매니페스트 | Android Chrome 홈 화면 standalone 설치용 |
-| `app/sw.js` | **완료 (신규)** | 오프라인 우선 Service Worker | 앱 셸 + 로컬 `vendor/` 프리캐싱, 외부 도메인 요청 차단 |
-| `app/styles/main.css` | **완료 (신규)** | 모바일 전자 문제집 스타일시트 | 글자 크기 3단계, 다크 모드, 선택지 소거, 2단 아코디언, 세로 분수 폴백 |
-| `app/icons/icon-192.svg`, `icon-512.svg` | **완료 (신규)** | 로컬 SVG 앱 아이콘 | 외부 리소스 0건 |
-| `app/vendor/README.md` | **완료 (신규)** | 오프라인 KaTeX·JSZip 로컬 배치 안내 | 공식 릴리스 URL 및 `app/vendor/` 정확한 배치 경로 문서화 |
-| `app/js/constants.js` | **완료 (신규)** | 앱 상수·KST 날짜·HTML 이스케이프 유틸 | KST 달력·세션 ID 생성 |
-| `app/js/guard.js` | **완료 (신규)** | 9대 출제 하드 가드 모듈 | `verified`+`human_checked`+`approved_at`+미중지+미신고+KST 00:00 만료+새 기기 잠금 |
-| `app/js/zip_reader.js` | **완료 (신규)** | 오프라인 `.zip` 해제기 | 로컬 `vendor/jszip.min.js` 우선 + 브라우저 표준 `DecompressionStream` 내장 폴백 |
-| `app/js/math_renderer.js` | **완료 (신규)** | 오프라인 수식 렌더러 | 로컬 `vendor/katex/` 우선 + 내장 세로 분수 HTML·괄호식 폴백 |
-| `app/js/db.js` | **완료 (신규)** | IndexedDB 7스토어 및 원자적 트랜잭션 | `packs/questions/media/study_progress/study_logs/settings/tombstones`, `(session_id, item_index)` 중복 차단, 신고 보존 복구 |
-| `app/js/engine.js` | **완료 (신규)** | 학습 세션·오늘의 10문제·통계 계산 엔진 | Leitner 복습, 연속 학습일(게임 요소 0건), 단원 표본 10 미만 보류 |
-| `app/js/backup.js` | **완료 (신규)** | 백업 JSON 생성 및 복구 전 무결성 검사 | SHA-256 체크섬, 누적 `tombstones`+세대 번호, 변경 전후 Diff 생성 |
-| `app/js/app.js` | **완료 (신규)** | 메인 모바일 UI 컨트롤러 | 4탭, 선택지 소거(길게누르기/✕), 자가채점 3버튼, 2단 해설, 신고 즉시 숨김 |
-| `tests/test_build_pack.py` | **완료 (신규)** | `build_pack.py` 단위 테스트 3건 | 정식 팩 빌드·미검증 차단·가드 테스트 팩 검증 |
-| `tests/test_app_logic.mjs` | **완료 (신규)** | Node ES 모듈 앱 로직 테스트 4건 | 하드 가드, KST 00:00 잠금, 백업 체크섬·위변조 차단, 오늘의 10문제·수식 폴백 |
+| `tools/build_pack.py` | **개편 완료 (v1.3.0)** | 3종 `.studynote.zip` 팩 빌더 (`full` / `questions` / `textbook`) | `validate_bank` 선실행, `--pack-type`·`--textbook` 지원, 기본서도 `verified`+`human_checked`만 허용·금지 표기 차단 |
+| `app/index.html` | **개편 완료 (v1.3.0)** | 무빌드 정적 PWA 앱 셸 (하단 5탭 + 설정 분리) | `<use href="./icons/sprite.svg#..."/>` 일괄 교체, `#btn-header-jump`/`#btn-font-quick`/`#btn-open-settings`/`#jump-modal`, 하단 5탭(`홈/개념서/문제/복습/통계`) |
+| `app/manifest.webmanifest` | **완료 (유지)** | PWA / WebAPK 설치 매니페스트 | `icon-192.png`·`icon-512.png`(`purpose: "any maskable"`) 등록 |
+| `app/sw.js` | **개편 완료 (v1.3.0)** | 오프라인 우선 Service Worker (`v1.3.0`) | `./icons/sprite.svg` 프리캐시 추가, 경로 접두사 기반 구캐시 정리·오프라인 준비 확인·외부 요청 차단 유지 |
+| `app/styles/main.css` | **개편 완료 (v1.3.0)** | 4장 시안 디자인 시스템 스타일시트 (`DESIGN_SYSTEM.md`) | 라이트(`#F7F8FA`/`#FFFFFF`/`#E8ECF0`/`#3157E1`)·다크(`#111418`/`#1A1E24`/`#5B82F6`), 숙지도 3색, 4화면 컴포넌트, `padding-bottom: calc(80px + env(safe-area-inset-bottom))` |
+| `app/icons/sprite.svg` | **완료 (신규, v1.3.0)** | Lucide 1.75px 단일 선 굵기 24×24 SVG 스프라이트 | 24개 심볼 내장(통합본=상자/문제팩=체크리스트/기본서=책 등), 외부 리소스·이모지 0건 |
+| `app/icons/icon-192.png`, `icon-512.png` | **완료 (유지)** | 갤럭시 WebAPK 정식 설치용 PNG 아이콘 | 로컬 번들 유지 |
+| `app/icons/icon-192.svg`, `icon-512.svg` | **완료 (유지)** | 로컬 SVG 앱 아이콘 (파비콘·보조) | 외부 리소스 0건 |
+| `app/vendor/README.md` | **완료 (유지)** | 오프라인 KaTeX·JSZip 로컬 배치 안내 | 공식 릴리스 URL 및 `app/vendor/` 정확한 배치 경로 문서화 |
+| `app/js/constants.js` | **개편 완료 (v1.3.0)** | 앱 상수·KST 날짜·HTML 이스케이프 유틸 | `APP_VERSION: 1.3.0`, `DB_VERSION: 2`, `PACK_TYPE_LABELS`, `MASTERY_LABELS` 추가 (SemVer·KST 자정 타이머 무손상 유지) |
+| `app/js/guard.js` | **완료 (무수정 유지)** | 9대 출제 하드 가드 모듈 (Codex PASS) | `v1.3.0` 개편 시 무수정 유지 |
+| `app/js/zip_reader.js` | **완료 (유지)** | 오프라인 `.zip` 해제기 | 로컬 `vendor/jszip.min.js` 우선 + 브라우저 표준 `DecompressionStream` 내장 폴백 |
+| `app/js/math_renderer.js` | **완료 (유지)** | 오프라인 수식 렌더러 | 로컬 `vendor/katex/` 우선 + 내장 세로 분수 HTML·괄호식 폴백 |
+| `app/js/db.js` | **개편 완료 (v1.3.0)** | IndexedDB 8스토어(`concepts` 추가) 및 원자적 트랜잭션 | 3종 팩(`full`/`questions`/`textbook`) 설치·제거 시 `study_progress`/`study_logs` 영구 보존, `setMasteryAtomic` 추가 |
+| `app/js/engine.js` | **개편 완료 (v1.3.0)** | 학습 세션·오늘의 10문제·통계·숙지도 집계 엔진 | `computeMasterySummary` 및 `buildMasteryExportJson`(모름·애매함 맞춤 암기노트 JSON) 추가 |
+| `app/js/backup.js` | **완료 (유지)** | 백업 JSON 생성 및 복구 전 무결성 검사 (Codex PASS) | `mastery`·`concept_state` 포함 무손상 왕복 확인 |
+| `app/js/past_exam.js` | **완료 (유지)** | 공식 기출(`official_past`) 등록·중복 차단·회차별 정렬 모듈 | 0문항 첫 등록, 동일 회차·번호 중복 차단, 미승인·금지문구 출제 차단, 개인 기출 JSON 내보내기 |
+| `app/js/concepts.js` | **개편 완료 (v1.3.0)** | 독립 개념서 및 시각적 암기 렌더러 | `concepts` 스토어 검증 기본서 + 문제 `concept_ids`/`priority` 통합 병합, 미승인·회수·신고 자동 가림 유지 |
+| `app/js/app.js` | **개편 완료 (v1.3.0)** | 메인 모바일 UI 컨트롤러 (4장 시안 + 설정 분리) | 홈(오늘의 학습+개념서/문제 전환+시험별 카드+숙지도 3색) / 개념서(단원 점프+핵심 출제 흐름+단원 하단 바) / 문제풀이(`7/10 ▾` 점프+`가+`+숙지도 3버튼+관련 개념서 링크) / 통계(전용) / 설정(3종 팩·중지목록·백업·암기노트·화면) |
+| `tests/test_build_pack.py` | **보강 완료 (4건)** | `build_pack.py` 단위 테스트 4건 | 정식 팩, 미검증 차단, 가드 테스트 팩, **3종 팩(`textbook`/`full`/`questions`) + 미승인 기본서 차단** 검증 |
+| `tests/test_app_logic.mjs` | **보강 완료 (9건)** | Node ES 모듈 앱 로직 테스트 9건 | 하드 가드, 백업, SemVer/자정, 기출, 개념서, **숙지도 3단계 집계·암기노트 JSON·저장 기본서 병합·백업 왕복** 검증 |
 | `dist/packs/sample-validation-pack-0.1.0.studynote.zip` | **빌드 완료 (로컬)** | 가상 샘플 3문항 정식 테스트 팩 (`.gitignore` 제외) | 한능검·KBS공통지문·가스계산/단답 3문항 즉시 풀이·복습·백업 테스트용 |
 | `dist/packs/kh-advanced-pilot-10-0.1.0.studynote.zip` | **빌드 완료 (로컬)** | 한국사 시범 10문항 승인 완료 문제팩 (`.gitignore` 제외) | `verified: 10`, `tombstone_generation: 1`, 스마트폰·로컬 서버 즉시 학습 가능 |
 | `dist/packs/tombstones.json` | **빌드 완료 (로컬)** | PC 최신 중지 목록 단독 파일 (`.gitignore` 제외) | 새 기기 복구 후 `[PC 중지목록 대조]`용 (`tombstone_generation: 1`) |
-| `docs/WORK_QUEUE.md` | **완료 (신규)** | 문제은행 6시간 주기 자동 구축 작업 큐 (한국사+KBS 11배치) | 배치 1(`kh_batch_01`) 완료, 잔여 10배치(100문항) 대기 |
+| `docs/WORK_QUEUE.md` | **PAUSED 전환** | 기존 단독 문제은행 큐 (배치 1~3 완료, 4~11 `PAUSED`) | 기존 40문항(시범 10 + 배치 1~3 30) 보존, Track B 단원 기본서+연계 문제 체계로 전환 |
 | `data/batches/kh_batch_01.json` | **완료 (신규)** | 한국사 심화 배치 1 (`H-000011`~`H-000020`, `needs_review` 10건) | 독립 블라인드 10/10 일치, `H-000017` rev.2 수정·재검증 통과, `validate_bank.py` 0오류 |
+| `data/batches/kh_batch_02.json` | **완료 (신규)** | 한국사 심화 배치 2 (`H-000021`~`H-000030`, `needs_review` 10건) | 고려 시대 집중, 독립 블라인드 10/10 일치·결함 0건, `validate_bank.py` 0오류 |
+| `data/batches/kh_batch_03.json` | **완료 (신규)** | 한국사 심화 배치 3 (`H-000031`~`H-000040`, `needs_review` 10건) | 조선 전기·후기 집중, Codex 새 대화창 10/10 일치(3건 rev.2 재검증 통과), `validate_bank.py` 0오류 |
 
 ---
 
@@ -138,6 +159,38 @@ Phase 3(시범 검토 및 스키마 구축)과 Phase 4(PWA 기술 스파이크) 
 - **문서(`docs/PRD.md`):** Phase 3 한국사 단독 통과 허용, 검증 순서 통일(`초안 → 블라인드 → 원문 대조 → Python 검산 → 최종 승인`), 재검토일·만료일 KST 00:00 잠금 경계 통일, MVP 포함 범위에 `즐겨찾기` 명시, `passages[]`·`law_expiry_type`/`law_expiry_date`·`human_checked`+`approved_at` 거부 규칙 명시, IndexedDB `session_id + item_index` 고유 키 및 제출 트랜잭션 내 재확인 명시, 백업 `tombstones`+`tombstone_generation` 포함 및 새 기기 확인 전 열람 전용·복구 시 기존 미해결 신고 보존·원자적 전환 명시.
 - **스키마(`schema/question.schema.json`) & 검증기(`tools/validate_bank.py`):** `allOf` 조건부 검증 규칙 추가, `--only-ids`·`--fail-on-expired` 옵션 추가, 모든 차단 게이트 단위 테스트 통과.
 
+### 4.4 `v1.2.0` UI 개편 · 기출문제 등록/회차풀이 · 독립 개념서 검증 (2026-12-24 실행)
+- **핵심 안전 가드 보존 확인:** `app/js/guard.js` 변경 **0건** (9대 출제 하드 가드 무수정 유지), `db.js` 기존 감사 통과 함수 무손상 유지(`saveUserPastQuestionAtomic` 및 `concept_state` 백업 복원만 추가)
+- **기출문제 기능 (`v1.2.0`):** `schema/question.schema.json`과 `tools/validate_bank.py`에 `past_exam`(회차·문항 번호·시행일) 및 동일 회차·동일 번호 중복 오류(`DUPLICATE_PAST_EXAM_NUMBER`) 추가. 문제 탭 3단 전환(`과목별 문제 | 기출문제 | 모의고사`), `official_past` 분리, 0문항 상태 첫 등록, 원문·권리 2중 체크 미완료 시 `needs_review` 출제 차단 확인
+- **독립 개념서 및 시각적 암기 (`v1.2.0`):** 하단 5탭(`홈 / 개념서 / 문제 / 복습 / 관리`) 확장, 9대 하드 가드 통과 자료만 표시(회수·신고·미승인 시 자동 가림), 한능검(세로 연표·원인→사건→결과 흐름·360px 세로카드 비교표)·KBS(✕/○ 글자 및 띄어쓰기 `∨` 강조)·가스(번호 SVG 도식 확대·대체설명·세로분수·기호/단위표·단계 흐름), `concept_ids` 양방향 이동 및 위치 유지, 핵심요약/전체이론 전환·검색·즐겨찾기·완료·형광펜·메모·모아보기 및 `concept_state` 백업 체크섬 검증 통과
+- **WebAPK 매니페스트·아이콘 및 외부 CDN 검사:** `app/manifest.webmanifest`·`schema/question.schema.json` JSON 파싱 통과, `app/icons/icon-192.png`·`icon-512.png` 및 `sw.js` `v1.2.0` 프리캐시 등록, `app/` 런타임 외부 `http://`/`https://` 요청 **0건**
+- **구문 및 자동 테스트:**
+  - `node --check` (`app/sw.js`, `app/js/*.js`): **11/11 파일 통과**
+  - `node --test tests/test_app_logic.mjs`: **8/8 통과 (91.3ms)**
+  - `python -m unittest discover -s tests -v`: **16/16 통과 (0.094s)**
+- **미실행 검증 (사용자 실기기 수동 점검 필요):** PC 브라우저 `360px` 화면 육안 점검(글자 크게·다크 모드·모바일 세로카드 표·도식 확대), GitHub Pages 푸시 후 갤럭시 Chrome WebAPK 설치 및 비행기 모드 완전 종료 후 재실행, 실제 브라우저 IndexedDB 기출 등록→풀이→개념서 왕복→백업/복구 E2E.
+
+### 4.5 `v1.3.1` 실기기 피드백 반영 · 개념서 2단계 목차·도판 SVG·PDF 내보내기·Part 01 v1.0.1 팩 (2026-12-27 실행)
+- **핵심 안전 가드 보존 확인:** `app/js/guard.js` 변경 **0건**, 외부 CDN 요청 **0건**, 학습 기록(`study_progress`/`study_logs`) 영구 보존 유지
+- **사용자 피드백 8건 전면 반영 (`app/` v1.3.1, `sw.js` `v1.3.1`):**
+  1. **개념서 2단계 파트·챕터 목차 개편 (`app/js/concepts.js`, `app/js/app.js`, `app/styles/main.css`):** 개념 전체를 한 화면에 길게 나열하지 않고 1단계(파트 → 챕터별 아이콘 행) → 2단계(선택 개념 상세 이론)로 분리하고, 개념서 하단 `'관련 문제 풀기'` 버튼 제거
+  2. **시험별 맞춤형 개념 필터 (`getExamConceptCollections`):** 한국사 심화(`연표·흐름 / 비교표 / 암기 팁 / 즐겨찾기`, 공식·단위 제외), KBS한국어(`어문·비교 / 암기 팁 / 즐겨찾기`), 가스기사 실기(`공식·단위 / 장치 도식 / 암기 팁 / 즐겨찾기`, 연표 제외)
+  3. **상단 `가+` 및 `'오늘의 10문제'` 제거:** 글자 크기 조절은 설정(⚙) 화면으로 일원화, 홈·문제 탭의 `'오늘의 10문제'` 카드 제거
+  4. **개념서 시각 도판 렌더링 + Part 01 6종 SVG 도판 제작 (`textbooks/kh/assets/kh_p01_*.svg`):** 구석기~삼한 6개 개념 전체에 자체 오프라인 SVG 도판 부착, 탭 시 전체 확대 모달 지원 (`textbooks/` `.gitignore` 비공개 보호)
+  5. **숙지도 하드 가드 차단 원인 해소 및 안내 개선:** `tools/build_pack.py`가 기본서 단독 팩에도 `tombstone_generation`을 상속(`gen=1`)하도록 보정해 `textbook` 팩 설치 시 `TOMBSTONE_UNCONFIRMED_DEVICE` 잠금이 걸리지 않게 수정, 통계 화면에 한글 사유 설명 + 설정 이동 버튼 추가
+  6. **맞춤 암기노트 PDF 다운로드 (인앱 + PC 도구):** 앱 내 `PDF 저장` 버튼(`#print-sheet` A4 인쇄 시트, 9대 하드 가드 적용)과 PC Python 도구 `tools/export_mastery_pdf.py`(Microsoft Edge/Chrome 헤드리스 PDF 출력 + HTML 폴백) 구축 및 실제 A4 PDF 생성 검증 완료(70KB `%PDF-`)
+- **Part 01 v1.0.1 3종 팩 빌드 (`dist/packs/`, `.gitignore` 비공개):**
+  - `kh-part01-full-1.0.1.studynote.zip` (`full`, 24문항 + 6개념 + SVG 도판 6종, `tombstone_gen=1`)
+  - `kh-part01-questions-1.0.1.studynote.zip` (`questions`, 24문항, `tombstone_gen=1`)
+  - `kh-part01-textbook-1.0.1.studynote.zip` (`textbook`, 6개념 + SVG 도판 6종, `tombstone_gen=1`)
+  - `tombstones.json` (`tombstone_gen=1`)
+- **자동 테스트 결과:**
+  - `node --check` (`app/sw.js` + `app/js/*.js`): **11/11 통과**
+  - `node --test tests/test_app_logic.mjs`: **12/12 통과**
+  - `python -m unittest discover -s tests -v`: **18/18 통과**
+  - `validate_bank.py data/questions/kh/part01_merged.json`: **24/24 verified, ERROR 0 / WARNING 0**
+  - Part 01 v1.0.1 E2E 시뮬레이션: **출제 가능 24/24 (차단 0), 검증 개념 6/6, 도판 매칭 6/6**
+
 ---
 
 ## 5. Phase 3 시범 검토 실측 기록표 (진행 중)
@@ -156,7 +209,7 @@ Phase 3(시범 검토 및 스키마 구축)과 Phase 4(PWA 기술 스파이크) 
 
 | 시험 | MVP 목표 | 1차 목표 | 장기 목표 | 작성 중(`draft`) | 검토 필요(`needs_review`) | 검증 완료(`verified`) | 수정 필요(`needs_fix`) | 사용 중지(`deprecated`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 한국사 심화 | 30~50 | 500 | 2,000 | 0 | **10** *(배치1 10)* | **10** *(시범 10)* | 0 | 0 |
+| 한국사 심화 | 30~50 | 500 | 2,000 | 0 | **30** *(배치1~3 30)* | **34** *(시범 10 + Part 01 24)* | 0 | 0 |
 | KBS한국어 | 0 *(시범 10)* | 500 | 2,000 | 0 | 0 | 0 | 0 | 0 |
 | 가스기사 실기 | 0 *(시범 10)* | 500 | 1,500 | 0 | 0 | 0 | 0 | 0 |
 

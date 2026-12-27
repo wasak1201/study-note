@@ -6,7 +6,7 @@
 
 ## 1. 작업 시작 전 필수 확인
 
-- 작업에 들어가기 전에 **사용자의 최신 요청**, [PRD.md](PRD.md)(확정된 기획안), 현재 프로젝트 폴더 구조를 먼저 확인한다.
+- 작업에 들어가기 전에 **사용자의 최신 요청**, [docs/PRD.md](docs/PRD.md)(확정된 기획안), [docs/HANDOFF.md](docs/HANDOFF.md)(현재 인계 상태 및 `allowed_files`), [docs/TEXTBOOK_GUIDELINES.md](docs/TEXTBOOK_GUIDELINES.md)(교재 제작 지침)을 먼저 확인한다.
 - `PRD.md`에서 확정한 개발 우선순위와 단계 순서를 따른다.
   - 우선순위: 1) 충분한 문제은행 확보 → 2) 상세하고 정확한 문제 해설 → 3) 모바일 가독성 및 조작 편의성 → 4) 오답노트 및 반복 학습 → 5) 학습 데이터 저장 및 백업 → 6) 학습 통계 및 취약점 분석 → 7) 디자인 및 기타 편의 기능
   - 앞 단계의 완료 조건을 검증한 뒤 다음 단계로 진행한다.
@@ -58,7 +58,8 @@
   - API 키, 액세스 토큰, 시크릿, `.env` 및 `.env.*` 파일 (단, 값이 비어 있는 `.env.example` 템플릿은 허용)
   - 사용자의 실제 학습 기록 백업본, 로컬 데이터베이스, 개인 메모 등 개인 데이터
   - 저작권 제한이 있는 원본 기출 PDF·이미지·문제집 스캔본 등 외부 공유가 금지된 원자료(`raw-materials/`, `private/` 등 로컬 전용 경로에 보관)
-- 저장소 초기화 시 `.gitignore`에 `.env*`, 로컬 학습 데이터·백업 디렉터리, 저작권 제한 원자료 경로를 최우선으로 등록한다.
+  - 1인 개인 소장 학습 자료(`notes/`, `textbooks/`, `data/`, `packs/`, `docs/*.diff`, `*.studynote.zip`, `tombstones.json`) — 공개 GitHub 저장소에는 순수 빈 앱 본체(`app/`)와 공개 문서·도구만 커밋한다.
+- 저장소 초기화 및 갱신 시 `.gitignore`에 `.env*`, `notes/`, `textbooks/`, `data/`, `packs/`, `docs/*.diff`, 로컬 학습 데이터·백업 디렉터리, 저작권 제한 원자료 경로를 유지한다.
 - 커밋 전 `git status`와 `git diff --cached`로 민감 정보, 개인 데이터, 저작권 제한 원자료가 포함되지 않았는지 반드시 점검한다.
 - 테스트, 예시, 스크린샷, 문서에는 실제 개인 학습 기록이나 미검증 원자료 대신 가상의 더미(샘플) 데이터를 사용한다.
 - 사용자의 학습 기록과 오답 데이터를 로그 파일, 외부 분석 도구, 미승인 서버로 전송하지 않는다.
@@ -76,7 +77,27 @@
 
 ---
 
-## 7. 기술 스택 및 폴더 구조 (확정 후 기록)
+## 7. 확정 기술 스택, 폴더 구조 및 3자 AI 토큰 절약 협업 규칙
 
-- 현재 **Phase 1(초기 기획 및 개발 방향 수립)** 단계이므로 기술 스택, 로컬 저장·백업 방식, 문제은행 데이터 구조, 폴더 구조는 아직 확정되지 않았다.
-- `PRD.md`가 확정되면 이 섹션에 최종 기술 스택, 데이터 저장·백업 규칙, 폴더 구조를 업데이트한다.
+### 7.1 기술 스택 및 단원별 분리 · 3종 팩 빌드 체계
+- **앱 본체 (`app/`):** 무빌드 정적 PWA (HTML5 + CSS3 + Vanilla JS ES Modules + Service Worker + IndexedDB + 오프라인 로컬 KaTeX/JSZip 폴백, 외부 CDN 0건)
+- **IndexedDB 스토어:** `packs`, `questions`, `concepts`(기본서 단원/개념), `media`, `study_progress`, `study_logs`, `settings`, `tombstones` — 3종 팩 불러오기·갱신 시 기존 문제 ID는 불변이며 `study_progress`·`study_logs`는 절대 초기화하지 않는다.
+- **PC 원본 분리 관리 (로컬 비공개, `.gitignore` 제외):**
+  - 단원 기본서: `textbooks/<exam>/chXX.json` (예: `textbooks/kh/ch05.json`)
+  - 단원 연계 문제: `data/questions/<exam>/chXX_batchXX.json` (증량 시 `batch02`, `batch03` 추가)
+  - 유튜브 강의 포인트 메모: `notes/yt_points_<단원ID>.md`
+- **3종 `.studynote.zip` 빌드 (`tools/build_pack.py`):**
+  1. `full`: 전체 통합본 팩 (기본서 + 문제 + 이미지)
+  2. `questions`: 문제 팩 (문제 + 이미지 단독)
+  3. `textbook`: 기본서 팩 (기본서 + 이미지 단독)
+- **앱 IA 개편:** 최상위 영역을 **개념서(기본서)**와 **문제(퀴즈)**로 구분하고 각 내부를 시험별로 분리한다. 팩 불러오기(3종)·백업/복구·PC 중지목록 대조·맞춤 암기노트 JSON 내보내기·글자 크기·다크 모드는 **상단 우측 설정(톱니바퀴) 메뉴**로 분리하고 `통계`는 학습 현황·취약 분석에만 집중한다.
+
+### 7.2 다중 AI 역할 분담 및 토큰 절약 원칙 (`docs/HANDOFF.md` 기반)
+- **Antigravity (Gemini — 주력 담당):** 문서 작성, 저장소 탐색, 앱·UI 구현 및 보정, 자동 테스트, `git diff` 생성, 1차 전수 스캔, 기본서·문제 초안 작성.
+- **Antigravity (Claude — 초경량 1회 전용):** Track A Step 2의 `docs/DESIGN_SYSTEM.md`(150줄 이내) 1회 작성에만 투입한다. 기존 코드 전체 탐색·코드 수정·Track B 반복 작업에는 투입하지 않는다.
+- **Codex (ChatGPT — 독립 감사 전용, 반드시 용도별 새 대화 Fresh Session):**
+  1. **Allowlist 엄수:** `docs/HANDOFF.md`의 `allowed_files`(1~3개) 외 폴더 전체 탐색(`ls`/`grep`/임의 파일 열람) 금지.
+  2. **코드 감사 = Diff 중심:** 전체 파일 대신 Gemini가 생성한 `docs/step3.diff`와 지정 파일만 감사.
+  3. **문제·기본서 검토 = 새 대화 단독 패킷:** 코드 감사와 완전히 분리된 새 대화에서 `*_blind.json` 10문항 패킷 1개만 입력받아 `{id, answer, flag, reason_1line}` 간결 JSON으로만 회신.
+  4. **전체 일괄 통검수(Full Audit):** 최종 배포 직전(앱 v1.0 마무리 또는 1과목 전 단원 완료 마일스톤)에 딱 **1회**만 수행(Gemini 1차 전수 점검 리포트 선행 후 Codex 최종 통검수).
+- **인계 게이트:** 테스트 실패·구문 오류·`ERROR > 0` 상태로 다음 단계 인계 금지.

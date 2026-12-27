@@ -1,4 +1,4 @@
-import { addDaysKst, getKstDateString } from "./constants.js";
+import { APP_VERSION, addDaysKst, getKstDateString, getKstIsoNow } from "./constants.js";
 import { checkQuestionEligibility } from "./guard.js";
 
 /**
@@ -234,5 +234,112 @@ export function computeStudyStats(snapshot, examId = null, todayKstOverride = nu
     favoriteCount,
     reportedCount,
     unitStats,
+  };
+}
+
+/**
+ * Computes 3-level mastery summary ('잘 앎' / '애매함' / '모름') for Home and Stats screens.
+ */
+export function computeMasterySummary(snapshot, examId = null) {
+  let known = 0;
+  let unsure = 0;
+  let unknown = 0;
+
+  for (const p of snapshot.progressList || []) {
+    if (examId && p.exam_id !== examId) continue;
+    if (p.mastery === "known") {
+      known++;
+    } else if (p.mastery === "unsure") {
+      unsure++;
+    } else if (p.mastery === "unknown") {
+      unknown++;
+    } else if (p.attempts > 0) {
+      if (p.unresolved || p.last_result === "wrong") unknown++;
+      else if (p.last_result === "partial") unsure++;
+      else if (p.last_result === "correct") known++;
+    }
+  }
+  return { known, unsure, unknown, total: known + unsure + unknown };
+}
+
+/**
+ * Builds a clean JSON export of '모름(unknown)' and '애매함(unsure)' items for PC Python
+ * textbook-linked custom memorization note PDF generation.
+ * Enforces full 9-gate checkQuestionEligibility before exporting and excludes blocked or missing-source items
+ * without mutating study_progress or study_logs.
+ */
+export function buildMasteryExportJson(snapshot, examId = null, todayKstOverride = null) {
+  const todayKst = todayKstOverride || getKstDateString();
+  const qMap = new Map((snapshot.questions || []).map((q) => [q.id, q]));
+  const items = [];
+  let excludedBlocked = 0;
+
+  for (const p of snapshot.progressList || []) {
+    if (examId && p.exam_id !== examId) continue;
+    const effectiveMastery =
+      p.mastery ||
+      (p.unresolved || p.last_result === "wrong"
+        ? "unknown"
+        : p.last_result === "partial"
+        ? "unsure"
+        : null);
+    if (effectiveMastery !== "unknown" && effectiveMastery !== "unsure") continue;
+
+    const q = qMap.get(p.question_id);
+    if (!q) {
+      excludedBlocked++;
+      continue;
+    }
+
+    const guard = checkQuestionEligibility(q, {
+      tombstoneKeys: snapshot.tombstoneKeys,
+      progress: p,
+      passageMap: snapshot.passageMap,
+      mediaKeys: snapshot.mediaKeys,
+      todayKst,
+      tombstoneMeta: snapshot.tombstoneMeta,
+      targetStandardsByExam: snapshot.targetStandardsByExam,
+    });
+    if (!guard.eligible) {
+      excludedBlocked++;
+      continue;
+    }
+
+    const conceptIds = Array.from(
+      new Set([
+        ...(Array.isArray(q.concept_ids) ? q.concept_ids : []),
+        ...(Array.isArray(q.explanation?.concept_ids) ? q.explanation.concept_ids : []),
+      ])
+    );
+
+    items.push({
+      question_id: p.question_id,
+      exam_id: p.exam_id || q.exam_id || null,
+      unit_id: p.unit_id || q.unit_id || null,
+      mastery: effectiveMastery,
+      priority: q.priority || null,
+      concept_ids: conceptIds,
+      stem: q.stem || "",
+      core_explanation: q.explanation?.core || "",
+      memory_tip: q.explanation?.memory_tip || "",
+      attempts: p.attempts || 0,
+      wrong_count: p.wrong_count || 0,
+      next_review_date: p.next_review_date || null,
+    });
+  }
+
+  return {
+    export_type: "studynote_mastery_notes",
+    export_version: "1.0.0",
+    app_version: APP_VERSION,
+    created_at: getKstIsoNow(),
+    exam_filter: examId,
+    counts: {
+      total: items.length,
+      unknown: items.filter((i) => i.mastery === "unknown").length,
+      unsure: items.filter((i) => i.mastery === "unsure").length,
+      excluded_blocked: excludedBlocked,
+    },
+    items,
   };
 }

@@ -1,0 +1,783 @@
+import { EXAM_SHORT_LABELS, escapeHtml, getKstDateString } from "./constants.js";
+import { partitionQuestionsByGuard } from "./engine.js";
+import { renderMathBlockHtml } from "./math_renderer.js";
+
+/**
+ * Normalizes a concept_id into a readable Korean title when no explicit title is present.
+ */
+function deriveConceptTitle(conceptId, backingQuestions) {
+  const first = backingQuestions[0];
+  if (first?.learning_objective) {
+    const cleaned = first.learning_objective
+      .replace(/(을|를)?\s*(파악한다|구분한다|이해한다|비교한다|정리한다|확인한다|적용한다)\.?$/u, "")
+      .trim();
+    if (cleaned.length >= 4 && cleaned.length <= 52) {
+      return cleaned;
+    }
+    if (cleaned.length > 52) {
+      return cleaned.slice(0, 50) + "…";
+    }
+  }
+  return conceptId;
+}
+
+/**
+ * Extracts chronological year events from verified Korean History texts (core/detail/table).
+ * Strictly derived from verified backing texts; never invents unverified dates.
+ */
+function extractHistoryTimeline(questions) {
+  const events = [];
+  const seen = new Set();
+  const sentenceSplit = /[.。!?]\s+|\n+/;
+  const yearPattern = /(\d{3,4})\s*년/g;
+
+  for (const q of questions) {
+    const texts = [q.explanation?.core || "", q.explanation?.detail || ""];
+    for (const txt of texts) {
+      const sentences = txt.split(sentenceSplit);
+      for (const s of sentences) {
+        const clean = s.trim();
+        if (!clean || clean.length < 8) continue;
+        const matches = [...clean.matchAll(yearPattern)];
+        if (matches.length === 0) continue;
+        const yearNum = Number(matches[0][1]);
+        if (yearNum < 100 || yearNum > 2100) continue;
+        const key = `${yearNum}::${clean.slice(0, 24)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        events.push({
+          year: yearNum,
+          yearLabel: `${yearNum}년`,
+          summary: clean.length > 78 ? clean.slice(0, 76) + "…" : clean,
+        });
+      }
+    }
+
+    // Also inspect comparison_table rows for year markers (e.g., "1884년", "956년")
+    const tbl = q.explanation?.comparison_table;
+    if (tbl && Array.isArray(tbl.rows)) {
+      for (const row of tbl.rows) {
+        const joined = row.join(" · ");
+        const m = /(\d{3,4})\s*년?/.exec(joined);
+        if (!m) continue;
+        const yearNum = Number(m[1]);
+        if (yearNum < 300 || yearNum > 2050) continue;
+        const summary = joined.length > 78 ? joined.slice(0, 76) + "…" : joined;
+        const key = `${yearNum}::${summary.slice(0, 20)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        events.push({ year: yearNum, yearLabel: `${yearNum}년`, summary });
+      }
+    }
+  }
+
+  events.sort((a, b) => a.year - b.year);
+  return events.slice(0, 6);
+}
+
+/**
+ * Extracts structured Cause -> Event -> Result flow from verified Korean History texts.
+ */
+function extractHistoryFlow(q) {
+  const core = String(q.explanation?.core || "").trim();
+  const detail = String(q.explanation?.detail || "").trim();
+  const tip = String(q.explanation?.memory_tip || "").trim();
+
+  // Split core/detail into readable clauses
+  const parts = core
+    .split(/(?:이며,\s*|하고,\s*|하며,\s*|하여\s+|으로써\s+|결과\s+)/u)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 6);
+
+  const detailSentences = detail
+    .split(/[.。]\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 8);
+
+  const cause =
+    detailSentences[0] ||
+    (parts[0] ? parts[0] : q.learning_objective || "핵심 역사적 배경");
+  const event =
+    parts[0] && parts[0] !== cause
+      ? parts[0]
+      : tip || (core.length > 72 ? core.slice(0, 70) + "…" : core);
+  const result =
+    parts[1] ||
+    detailSentences[1] ||
+    (tip && tip !== event ? tip : "주요 역사적 의의·결과 확인");
+
+  return {
+    cause: cause.length > 86 ? cause.slice(0, 84) + "…" : cause,
+    event: event.length > 86 ? event.slice(0, 84) + "…" : event,
+    result: result.length > 86 ? result.slice(0, 84) + "…" : result,
+  };
+}
+
+/**
+ * Extracts wrong (X) vs right (O) Korean expression pairs from verified KBS explanation fields.
+ */
+function extractKoreanPairs(questions) {
+  const pairs = [];
+  const seen = new Set();
+
+  const pushPair = (wrong, right, note = "") => {
+    const w = String(wrong || "").trim();
+    const r = String(right || "").trim();
+    if (!w || !r || w === r) return;
+    const key = `${w}=>${r}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    pairs.push({ wrong: w, right: r, note: String(note || "").trim() });
+  };
+
+  for (const q of questions) {
+    // 1. From comparison_table if headers indicate wrong/right or expression comparison
+    const tbl = q.explanation?.comparison_table;
+    if (tbl && Array.isArray(tbl.headers) && Array.isArray(tbl.rows)) {
+      const hJoined = tbl.headers.join(" ");
+      if (/(오답|잘못|틀린|×|✕)/u.test(hJoined) && /(정답|올바|맞는|○)/u.test(hJoined)) {
+        const wIdx = tbl.headers.findIndex((h) => /(오답|잘못|틀린|×|✕)/u.test(h));
+        const rIdx = tbl.headers.findIndex((h) => /(정답|올바|맞는|○)/u.test(h));
+        for (const row of tbl.rows) {
+          if (wIdx >= 0 && rIdx >= 0) {
+            pushPair(row[wIdx], row[rIdx], row.find((_, i) => i !== wIdx && i !== rIdx) || "");
+          }
+        }
+      }
+    }
+
+    // 2. Pattern extraction: '표현1'(X) vs '표현2'(O) or '표현1' → '표현2'
+    const textSources = [
+      q.explanation?.core || "",
+      q.explanation?.memory_tip || "",
+      q.explanation?.pitfalls || "",
+      ...Object.values(q.explanation?.choice_notes || {}),
+    ];
+    for (const txt of textSources) {
+      // Pattern A: 'wrong'(X) / 'right'(O) or wrong(×) -> right(○)
+      const p1 = /['‘"「]([^'’"」]{1,28})['’"」]\s*\([×xX✕]\)\s*[/→▶,·\s]+\s*['‘"「]([^'’"」]{1,28})['’"」]\s*\([○oO◯]\)/gu;
+      for (const m of txt.matchAll(p1)) {
+        pushPair(m[1], m[2]);
+      }
+      // Pattern B: 'wrong' -> 'right' (or →)
+      const p2 = /['‘"「]([^'’"」]{1,28})['’"」]\s*(?:→|->|가 아니라|이 아니라|대신)\s*['‘"「]([^'’"」]{1,28})['’"」]/gu;
+      for (const m of txt.matchAll(p2)) {
+        pushPair(m[1], m[2]);
+      }
+      // Pattern C: "A(○), B(×)" or "A(×) / B(○)" without quotes
+      const p3 = /([가-힣\s]{2,18})\([×✕xX]\)\s*[/,·→]\s*([가-힣\s]{2,18})\([○◯oO]\)/gu;
+      for (const m of txt.matchAll(p3)) {
+        pushPair(m[1], m[2]);
+      }
+      const p4 = /([가-힣\s]{2,18})\([○◯oO]\)\s*[/,·]\s*([가-힣\s]{2,18})\([×✕xX]\)/gu;
+      for (const m of txt.matchAll(p4)) {
+        pushPair(m[2], m[1]);
+      }
+    }
+  }
+
+  return pairs.slice(0, 5);
+}
+
+/**
+ * Highlights character-level differences AND explicit whitespace markers (∨) between wrong & right expressions.
+ * Does NOT rely on color alone: uses bold + boxed underline + explicit ∨ spacing symbol + ✕/○ badges.
+ */
+export function renderKoreanDiffHtml(wrongText, rightText) {
+  const a = Array.from(String(wrongText || ""));
+  const b = Array.from(String(rightText || ""));
+
+  // Find longest common prefix and suffix to spotlight exact differing core
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const formatChars = (chars, isDiffSegment, isRight) =>
+    chars
+      .map((ch) => {
+        if (ch === " ") {
+          return `<span class="kdiff-space ${isDiffSegment ? "diff" : ""}" title="띄어쓰기">∨</span>`;
+        }
+        const safe = escapeHtml(ch);
+        if (isDiffSegment) {
+          return `<mark class="kdiff-mark ${isRight ? "ok" : "bad"}">${safe}</mark>`;
+        }
+        return safe;
+      })
+      .join("");
+
+  const renderSide = (arr, isRight) => {
+    const head = arr.slice(0, prefix);
+    const mid = arr.slice(prefix, arr.length - suffix);
+    const tail = arr.slice(arr.length - suffix);
+    return (
+      formatChars(head, false, isRight) +
+      formatChars(mid, true, isRight) +
+      formatChars(tail, false, isRight)
+    );
+  };
+
+  return {
+    wrongHtml: renderSide(a, false),
+    rightHtml: renderSide(b, true),
+  };
+}
+
+/**
+ * Builds an offline numbered schematic SVG for Gas Practical calculation/process concepts
+ * strictly from verified calculation_spec inputs & expected_unit (no unverified equipment claims).
+ */
+function buildGasDiagramSpec(questions) {
+  let calcSpec = null;
+  let mathBlocks = [];
+  let stepsLatex = [];
+
+  for (const q of questions) {
+    if (q.calculation_spec && !calcSpec) calcSpec = q.calculation_spec;
+    if (Array.isArray(q.math_blocks)) mathBlocks.push(...q.math_blocks);
+    if (Array.isArray(q.explanation?.steps_latex)) stepsLatex.push(...q.explanation.steps_latex);
+    for (const sq of q.sub_questions || []) {
+      if (sq.calculation_spec && !calcSpec) calcSpec = sq.calculation_spec;
+      if (Array.isArray(sq.math_blocks)) mathBlocks.push(...sq.math_blocks);
+      if (Array.isArray(sq.explanation?.steps_latex)) stepsLatex.push(...sq.explanation.steps_latex);
+    }
+  }
+
+  const symbolRows = [];
+  const callouts = [];
+
+  if (calcSpec && Array.isArray(calcSpec.inputs)) {
+    const circled = ["①", "②", "③", "④", "⑤", "⑥"];
+    calcSpec.inputs.forEach((inp, idx) => {
+      const numBadge = circled[idx] || `(${idx + 1})`;
+      symbolRows.push({
+        badge: numBadge,
+        symbol: inp.name,
+        unit: inp.unit,
+        sample: `${inp.value} ${inp.unit}`,
+      });
+      callouts.push({ badge: numBadge, label: `${inp.name} (${inp.unit})` });
+    });
+    const outBadge = circled[calcSpec.inputs.length] || `(${calcSpec.inputs.length + 1})`;
+    symbolRows.push({
+      badge: outBadge,
+      symbol: "산출 결과",
+      unit: calcSpec.expected_unit,
+      sample: `허용오차 ±${calcSpec.tolerance_pct}%`,
+    });
+    callouts.push({ badge: outBadge, label: `출력 (${calcSpec.expected_unit})` });
+  }
+
+  let diagramSvg = null;
+  let diagramAlt = "";
+  if (callouts.length > 0) {
+    const inputCalls = callouts.slice(0, Math.min(4, callouts.length - 1));
+    const outputCall = callouts[callouts.length - 1];
+    const inNodes = inputCalls
+      .map((c, i) => {
+        const y = 26 + i * 36;
+        return `
+          <rect x="14" y="${y}" width="118" height="28" rx="8" fill="#EDF3EF" stroke="#2D5A43" stroke-width="1.5"/>
+          <text x="24" y="${y + 18}" font-size="11.5" font-weight="700" fill="#1F1F1D">${escapeHtml(c.badge)} ${escapeHtml(c.label)}</text>
+          <line x1="132" y1="${y + 14}" x2="174" y2="86" stroke="#2D5A43" stroke-width="1.5" stroke-dasharray="3 2"/>
+        `;
+      })
+      .join("");
+
+    diagramSvg = `
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 176" role="img" aria-label="가스 계산 변수 및 공정 도식">
+        <rect x="0" y="0" width="360" height="176" rx="14" fill="#FAF8F3"/>
+        ${inNodes}
+        <rect x="174" y="48" width="84" height="76" rx="14" fill="#FFFFFF" stroke="#2D5A43" stroke-width="2"/>
+        <text x="216" y="79" text-anchor="middle" font-size="11.5" font-weight="800" fill="#2D5A43">압력·상태</text>
+        <text x="216" y="96" text-anchor="middle" font-size="11" font-weight="700" fill="#1F1F1D">변환 용기</text>
+        <text x="216" y="112" text-anchor="middle" font-size="9.5" fill="#6B6862">${escapeHtml(calcSpec.formula_id)}</text>
+        <line x1="258" y1="86" x2="278" y2="86" stroke="#B85336" stroke-width="2"/>
+        <polygon points="278,81 286,86 278,91" fill="#B85336"/>
+        <rect x="286" y="64" width="62" height="44" rx="10" fill="#FDF2EE" stroke="#B85336" stroke-width="1.8"/>
+        <text x="317" y="83" text-anchor="middle" font-size="11" font-weight="800" fill="#B85336">${escapeHtml(outputCall.badge)}</text>
+        <text x="317" y="99" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1F1F1D">${escapeHtml(calcSpec.expected_unit)}</text>
+      </svg>
+    `.trim();
+    diagramAlt = `번호가 달린 가스 계산 계통도: 입력 변수 ${inputCalls
+      .map((c) => `${c.badge} ${c.label}`)
+      .join(", ")}가 변환 공식(${calcSpec.formula_id})을 거쳐 ${outputCall.badge} ${outputCall.label}로 산출되는 흐름`;
+  }
+
+  return {
+    symbolRows,
+    diagramSvg,
+    diagramAlt,
+    mathBlocks,
+    stepsLatex,
+  };
+}
+
+/**
+ * Builds the verified concept catalog STRICTLY from questions that currently pass the 9-gate Hard Guard.
+ * If a backing question is tombstoned, reported, expired, unverified, or has unverified rights,
+ * it is excluded here — automatically hiding retracted/unverified concepts from the Concept Book.
+ */
+export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateString()) {
+  const { eligible, blocked } = partitionQuestionsByGuard(snapshot, null, null, todayKst);
+  const grouped = new Map();
+
+  for (const q of eligible) {
+    const mergedCids = Array.from(
+      new Set([
+        ...(Array.isArray(q.concept_ids) ? q.concept_ids : []),
+        ...(Array.isArray(q.explanation?.concept_ids) ? q.explanation.concept_ids : []),
+      ])
+    );
+    const cids = mergedCids.length > 0 ? mergedCids : [`CONCEPT-${q.id}`];
+
+    for (const cid of cids) {
+      if (!grouped.has(cid)) {
+        grouped.set(cid, []);
+      }
+      grouped.get(cid).push(q);
+    }
+  }
+
+  // Also accept verified concepts loaded from standalone textbook/full packs (concepts store)
+  const storedMap = snapshot.storedConceptMap || new Map();
+  const conceptIdsAll = new Set([...grouped.keys()]);
+  for (const [cid, sc] of storedMap.entries()) {
+    if (
+      sc &&
+      sc.status === "verified" &&
+      sc.verification?.human_checked === true &&
+      sc.verification?.approved_at &&
+      !snapshot.tombstoneKeys?.has(`${cid}::${sc.revision || 1}`)
+    ) {
+      conceptIdsAll.add(cid);
+    }
+  }
+
+  const concepts = [];
+  for (const conceptId of conceptIdsAll) {
+    const qs = grouped.get(conceptId) || [];
+    const sc = storedMap.get(conceptId) || null;
+    const primary = qs[0] || null;
+    if (!primary && !sc) continue;
+
+    const examId = sc?.exam_id || primary.exam_id;
+    const unitId = sc?.unit_id || primary.unit_id;
+    const unitMeta = snapshot.unitMap?.get(unitId);
+    const unitTitle = sc?.unit_title || unitMeta?.title || unitId;
+    const unitOrder = sc?.unit_order ?? unitMeta?.order ?? 99;
+    const partLabel = sc?.part_label || unitTitle;
+    const priority = sc?.priority || primary?.priority || "core";
+
+    const title = sc?.title || deriveConceptTitle(conceptId, qs);
+    const shortSummary = sc?.core_flow || sc?.summary || primary?.explanation?.core || "";
+    const details = [
+      ...(sc?.body ? [sc.body] : []),
+      ...qs.map((q) => q.explanation?.detail).filter(Boolean),
+    ];
+    const pitfalls = [
+      ...(sc?.pitfalls ? [sc.pitfalls] : []),
+      ...qs.map((q) => q.explanation?.pitfalls).filter(Boolean),
+    ];
+    const memoryTips = [
+      ...(sc?.memory_tip ? [sc.memory_tip] : []),
+      ...qs.map((q) => q.explanation?.memory_tip).filter(Boolean),
+    ];
+    const comparisonTable =
+      sc?.comparison_table ||
+      qs.find((q) => q.explanation?.comparison_table)?.explanation?.comparison_table ||
+      null;
+
+    // Deduplicate verified references
+    const refMap = new Map();
+    for (const r of sc?.references || []) {
+      const key = `${r.org}::${r.doc_title}::${r.section_or_page}`;
+      if (!refMap.has(key)) refMap.set(key, r);
+    }
+    for (const q of qs) {
+      for (const r of q.references || []) {
+        const key = `${r.org}::${r.doc_title}::${r.section_or_page}`;
+        if (!refMap.has(key)) refMap.set(key, r);
+      }
+    }
+
+    const pastQuestionIds = qs.filter((q) => q.source_type === "official_past").map((q) => q.id);
+    const practiceQuestionIds = qs.filter((q) => q.source_type !== "official_past").map((q) => q.id);
+
+    let visual = { kind: "summary" };
+    if (examId === "kh-advanced") {
+      visual = {
+        kind: "history",
+        timeline: sc?.timeline || (qs.length > 0 ? extractHistoryTimeline(qs) : []),
+        flow: sc?.flow || (primary ? extractHistoryFlow(primary) : null),
+        comparisonTable,
+      };
+    } else if (examId === "kbs-korean") {
+      visual = {
+        kind: "korean",
+        pairs: sc?.korean_pairs || (qs.length > 0 ? extractKoreanPairs(qs) : []),
+        comparisonTable,
+      };
+    } else if (examId === "gas-practical") {
+      const gasSpec = qs.length > 0 ? buildGasDiagramSpec(qs) : { symbolRows: [], diagramSvg: null, diagramAlt: "", mathBlocks: sc?.math_blocks || [], stepsLatex: [] };
+      visual = {
+        kind: "gas",
+        ...gasSpec,
+        comparisonTable,
+      };
+    }
+
+    const hasTimelineOrFlow =
+      visual.kind === "history" && (visual.timeline.length > 0 || Boolean(visual.flow));
+    const hasFormulaOrUnit =
+      visual.kind === "gas" &&
+      (visual.symbolRows.length > 0 || visual.mathBlocks.length > 0 || visual.stepsLatex.length > 0);
+    const hasTable = Boolean(comparisonTable && Array.isArray(comparisonTable.rows) && comparisonTable.rows.length > 0);
+    const hasKoreanDiff =
+      visual.kind === "korean" &&
+      ((Array.isArray(visual.pairs) && visual.pairs.length > 0) || hasTable);
+    const mediaList = Array.isArray(sc?.media) ? sc.media : [];
+    const hasDiagram =
+      (visual.kind === "gas" && Boolean(visual.diagramSvg)) || mediaList.length > 0;
+    const hasMemoryTip = memoryTips.length > 0;
+
+    concepts.push({
+      conceptId,
+      examId,
+      unitId,
+      unitTitle,
+      unitOrder,
+      partLabel,
+      chapterTitle: sc?.unit_title || unitTitle,
+      priority,
+      title,
+      shortSummary,
+      detail: details.join("\n\n"),
+      examPoint: sc?.exam_point || primary?.learning_objective || "",
+      pitfalls: pitfalls.join("\n"),
+      memoryTip: memoryTips.join(" / "),
+      comparisonTable,
+      media: mediaList,
+      _pack_id: sc?._pack_id || primary?._pack_id || "",
+      _pack_version: sc?._pack_version || primary?._pack_version || "",
+      references: Array.from(refMap.values()),
+      linkedQuestionIds: qs.map((q) => q.id),
+      pastQuestionIds,
+      practiceQuestionIds,
+      visual,
+      hasTimelineOrFlow,
+      hasFormulaOrUnit,
+      hasTable,
+      hasKoreanDiff,
+      hasDiagram,
+      hasMemoryTip,
+    });
+  }
+
+  concepts.sort((a, b) => {
+    if (a.examId !== b.examId) return a.examId.localeCompare(b.examId);
+    if (a.unitOrder !== b.unitOrder) return a.unitOrder - b.unitOrder;
+    return a.conceptId.localeCompare(b.conceptId);
+  });
+
+  // Count blocked questions per exam for honest transparency
+  const hiddenByExam = {};
+  for (const b of blocked) {
+    const eid = b.question?.exam_id || "unknown";
+    hiddenByExam[eid] = (hiddenByExam[eid] || 0) + 1;
+  }
+
+  return {
+    concepts,
+    conceptMap: new Map(concepts.map((c) => [c.conceptId, c])),
+    hiddenByExam,
+  };
+}
+
+/**
+ * Returns exam-tailored Concept Book category chips so each certification shows only relevant study tools.
+ * (e.g. Korean History: timeline/table, NOT formulas; Gas Practical: formula/diagram, NOT timeline.)
+ */
+export function getExamConceptCollections(examId) {
+  if (examId === "kh-advanced") {
+    return [
+      ["all", "전체"],
+      ["timeline", "연표 · 흐름"],
+      ["table", "비교표"],
+      ["memory", "암기 팁"],
+      ["favorite", "즐겨찾기"],
+    ];
+  }
+  if (examId === "kbs-korean") {
+    return [
+      ["all", "전체"],
+      ["korean_diff", "어문 · 비교"],
+      ["memory", "암기 팁"],
+      ["favorite", "즐겨찾기"],
+    ];
+  }
+  if (examId === "gas-practical") {
+    return [
+      ["all", "전체"],
+      ["formula", "공식 · 단위"],
+      ["diagram", "장치 도식"],
+      ["memory", "암기 팁"],
+      ["favorite", "즐겨찾기"],
+    ];
+  }
+  return [
+    ["all", "전체"],
+    ["memory", "암기 팁"],
+    ["favorite", "즐겨찾기"],
+  ];
+}
+
+/**
+ * Filters concepts by exam, unit, exam-tailored collection view,
+ * and full-text integrated search (including personal memos).
+ */
+export function filterConcepts(concepts, options = {}) {
+  const {
+    examId = null,
+    unitId = "",
+    collection = "all",
+    query = "",
+    notesMap = {},
+  } = options;
+  const qNorm = String(query || "").trim().toLowerCase();
+
+  return (concepts || []).filter((c) => {
+    if (examId && c.examId !== examId) return false;
+    if (unitId && c.unitId !== unitId) return false;
+
+    const note = notesMap[c.conceptId] || {};
+    if (collection === "timeline" && !c.hasTimelineOrFlow) return false;
+    if (collection === "table" && !c.hasTable) return false;
+    if (collection === "korean_diff" && !c.hasKoreanDiff) return false;
+    if (collection === "formula" && !c.hasFormulaOrUnit) return false;
+    if (collection === "diagram" && !c.hasDiagram) return false;
+    if (collection === "memory" && !c.hasMemoryTip) return false;
+    if (collection === "favorite" && !note.favorite) return false;
+
+    if (qNorm) {
+      const haystack = [
+        c.conceptId,
+        c.title,
+        c.unitTitle,
+        c.shortSummary,
+        c.detail,
+        c.pitfalls,
+        c.memoryTip,
+        EXAM_SHORT_LABELS[c.examId] || "",
+        note.memo || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(qNorm)) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Renders comparison tables that stay tabular on wide screens and auto-stack into vertical cards on 360px mobile.
+ */
+export function renderResponsiveTableHtml(table) {
+  if (!table || !Array.isArray(table.headers) || !Array.isArray(table.rows) || table.rows.length === 0) {
+    return "";
+  }
+  const headers = table.headers;
+  return `
+    <div class="responsive-table-wrap">
+      <table class="data-table responsive-card-table">
+        <thead>
+          <tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>
+        </thead>
+        <tbody>
+          ${table.rows
+            .map(
+              (row) =>
+                `<tr>${row
+                  .map(
+                    (cell, idx) =>
+                      `<td data-label="${escapeHtml(headers[idx] || `항목 ${idx + 1}`)}">${escapeHtml(cell)}</td>`
+                  )
+                  .join("")}</tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+/**
+ * Renders the primary visual memorization block shown immediately at the top of each Concept Card.
+ */
+export function renderConceptVisualHtml(concept) {
+  const v = concept.visual;
+  if (!v) return "";
+
+  if (v.kind === "history") {
+    const timelineHtml =
+      v.timeline && v.timeline.length > 0
+        ? `
+          <div class="visual-panel">
+            <div class="visual-panel-title">▸ 시대 흐름 세로 연표</div>
+            <ol class="v-timeline">
+              ${v.timeline
+                .map(
+                  (ev) => `
+                    <li class="v-timeline-item">
+                      <span class="v-timeline-year">${escapeHtml(ev.yearLabel)}</span>
+                      <span class="v-timeline-body">${escapeHtml(ev.summary)}</span>
+                    </li>
+                  `
+                )
+                .join("")}
+            </ol>
+          </div>
+        `
+        : "";
+
+    const flowHtml = v.flow
+      ? `
+        <div class="visual-panel">
+          <div class="visual-panel-title">▸ 원인 → 사건 → 결과 흐름도</div>
+          <div class="v-flow">
+            <div class="v-flow-step">
+              <span class="v-flow-badge">① 배경·원인</span>
+              <p>${escapeHtml(v.flow.cause)}</p>
+            </div>
+            <div class="v-flow-arrow" aria-hidden="true">↓</div>
+            <div class="v-flow-step accent">
+              <span class="v-flow-badge">② 핵심 사건·정책</span>
+              <p>${escapeHtml(v.flow.event)}</p>
+            </div>
+            <div class="v-flow-arrow" aria-hidden="true">↓</div>
+            <div class="v-flow-step">
+              <span class="v-flow-badge">③ 결과·역사적 의의</span>
+              <p>${escapeHtml(v.flow.result)}</p>
+            </div>
+          </div>
+        </div>
+      `
+      : "";
+
+    const tableHtml = v.comparisonTable
+      ? `
+        <div class="visual-panel">
+          <div class="visual-panel-title">▸ 핵심 업적·제도 비교</div>
+          ${renderResponsiveTableHtml(v.comparisonTable)}
+        </div>
+      `
+      : "";
+
+    return `${timelineHtml}${flowHtml}${tableHtml}`;
+  }
+
+  if (v.kind === "korean") {
+    const pairsHtml =
+      v.pairs && v.pairs.length > 0
+        ? `
+          <div class="visual-panel">
+            <div class="visual-panel-title">▸ 오답(✕) vs 정답(○) 글자·띄어쓰기(∨) 비교</div>
+            <div class="kdiff-list">
+              ${v.pairs
+                .map((pair) => {
+                  const diff = renderKoreanDiffHtml(pair.wrong, pair.right);
+                  return `
+                    <div class="kdiff-pair">
+                      <div class="kdiff-box bad">
+                        <span class="kdiff-tag">✕ 오답</span>
+                        <div class="kdiff-text">${diff.wrongHtml}</div>
+                      </div>
+                      <div class="kdiff-box ok">
+                        <span class="kdiff-tag">○ 정답</span>
+                        <div class="kdiff-text">${diff.rightHtml}</div>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+            <div class="kdiff-legend">※ 차이 글자는 굵은 테두리 강조, 띄어쓰기는 <strong>∨</strong> 기호로 표시됩니다.</div>
+          </div>
+        `
+        : "";
+    const tableHtml = v.comparisonTable
+      ? `<div class="visual-panel"><div class="visual-panel-title">▸ 어문 규범·표현 비교</div>${renderResponsiveTableHtml(
+          v.comparisonTable
+        )}</div>`
+      : "";
+    return `${pairsHtml}${tableHtml}`;
+  }
+
+  if (v.kind === "gas") {
+    const diagramHtml = v.diagramSvg
+      ? `
+        <div class="visual-panel">
+          <div class="visual-panel-title">▸ 번호 장치·변수 도식 (탭하여 확대)</div>
+          <figure class="diagram-figure">
+            <button type="button" class="diagram-zoom-btn" data-zoom-svg-concept="${escapeHtml(
+              concept.conceptId
+            )}" aria-label="도식 확대 보기">
+              ${v.diagramSvg}
+            </button>
+            <figcaption class="diagram-alt">${escapeHtml(v.diagramAlt)}</figcaption>
+          </figure>
+        </div>
+      `
+      : "";
+
+    const symbolTableHtml =
+      v.symbolRows && v.symbolRows.length > 0
+        ? `
+          <div class="visual-panel">
+            <div class="visual-panel-title">▸ 기호 · 단위 정리표</div>
+            ${renderResponsiveTableHtml({
+              headers: ["번호", "기호", "단위", "기준·비고"],
+              rows: v.symbolRows.map((r) => [r.badge, r.symbol, r.unit, r.sample]),
+            })}
+          </div>
+        `
+        : "";
+
+    const mathHtml =
+      (v.mathBlocks && v.mathBlocks.length > 0) || (v.stepsLatex && v.stepsLatex.length > 0)
+        ? `
+          <div class="visual-panel">
+            <div class="visual-panel-title">▸ 세로 분수 공식 · 단계별 계산 흐름</div>
+            ${(v.mathBlocks || []).map((mb) => renderMathBlockHtml(mb)).join("")}
+            ${
+              v.stepsLatex && v.stepsLatex.length > 0
+                ? `<div class="calc-flow">${v.stepsLatex
+                    .map(
+                      (st, idx) => `
+                        <div class="calc-flow-step">
+                          <span class="calc-step-num">STEP ${idx + 1}</span>
+                          ${renderMathBlockHtml(st)}
+                        </div>
+                      `
+                    )
+                    .join("")}</div>`
+                : ""
+            }
+          </div>
+        `
+        : "";
+
+    return `${diagramHtml}${symbolTableHtml}${mathHtml}`;
+  }
+
+  return "";
+}

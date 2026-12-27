@@ -826,6 +826,34 @@
         }
       }
     },
+    "PastExamMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exam_round",
+        "question_number"
+      ],
+      "properties": {
+        "exam_round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "공식 기출 회차 번호 (예: 제73회 -> 73)"
+        },
+        "question_number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "공식 기출 원문 문항 번호 (예: 1번 -> 1)"
+        },
+        "exam_date": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "시험 시행일 (선택, YYYY-MM-DD)"
+        }
+      }
+    },
     "Question": {
       "type": "object",
       "additionalProperties": false,
@@ -901,6 +929,26 @@
           "minimum": 1,
           "maximum": 3
         },
+        "priority": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "core",
+            "advanced",
+            null
+          ],
+          "description": "선택 필드: 출제 비중·학습 우선순위 (core: 필수 핵심 / advanced: 심화)"
+        },
+        "concept_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "선택 필드: 기본서·개념서 불변 concept_id 1:N 연결 배열 (기존 explanation.concept_ids와 하위 호환)"
+        },
         "source_type": {
           "type": "string",
           "enum": [
@@ -909,6 +957,17 @@
             "original_theory",
             "expected"
           ]
+        },
+        "past_exam": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/PastExamMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "source_type == 'official_past'일 때 회차·원문 문항 번호 메타데이터"
         },
         "status": {
           "type": "string",

@@ -1,5 +1,5 @@
 /* StudyNote Offline-First Service Worker (Path-Scoped Cache Cleanup) */
-const CACHE_VERSION = "v1.0.3";
+const CACHE_VERSION = "v1.3.1";
 const SCOPE_PATH = new URL(self.registration.scope).pathname;
 const SCOPE_PREFIX = `studynote-shell:${SCOPE_PATH}:`;
 const CACHE_NAME = `${SCOPE_PREFIX}${CACHE_VERSION}`;
@@ -9,8 +9,11 @@ const CORE_ASSETS = [
   "./index.html",
   "./manifest.webmanifest",
   "./styles/main.css",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
   "./icons/icon-192.svg",
   "./icons/icon-512.svg",
+  "./icons/sprite.svg",
   "./js/constants.js",
   "./js/db.js",
   "./js/guard.js",
@@ -18,6 +21,8 @@ const CORE_ASSETS = [
   "./js/math_renderer.js",
   "./js/engine.js",
   "./js/backup.js",
+  "./js/past_exam.js",
+  "./js/concepts.js",
   "./js/app.js",
 ];
 
