@@ -55,8 +55,12 @@ import {
   buildVerifiedConceptCatalog,
   filterConcepts,
   getExamConceptCollections,
+  isPartExpanded,
+  renderConceptDetailHtml,
+  renderConceptInlineHtml,
   renderConceptVisualHtml,
   renderResponsiveTableHtml,
+  togglePartExpansion,
 } from "./concepts.js";
 
 const SYNC_CHANNEL_NAME = "studynote-db-sync";
@@ -101,7 +105,9 @@ const state = {
     query: "",
     viewMode: "summary", // "summary" | "full"
     focusedConceptId: null,
-    openConceptId: null, // null = Part/Chapter list view; string = focused detail view
+    openConceptId: null, // null = Part accordion TOC view; string = focused detail view
+    expandedParts: new Set(),
+    filterCollapsedParts: new Set(), // temporary collapse overrides while search/filter auto-expands
   },
   conceptState: {
     viewMode: "summary",
@@ -2001,12 +2007,9 @@ async function renderConceptsView() {
       }">
         <div class="concept-head">
           <div style="min-width:0;flex:1;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span class="concept-unit-tag" style="margin-bottom:0;">${escapeHtml(openConcept.partLabel || openConcept.unitTitle)}</span>
-                ${priorityBadgeHtml}
-              </div>
-              <span class="muted" style="font-size:0.74rem;font-weight:600;">${escapeHtml(openConcept.conceptId)}</span>
+            <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
+              <span class="concept-unit-tag" style="margin-bottom:0;">${escapeHtml(openConcept.partLabel || openConcept.unitTitle)}</span>
+              ${priorityBadgeHtml}
             </div>
             <h3 class="concept-title">${escapeHtml(openConcept.title)}</h3>
           </div>
@@ -2042,8 +2045,12 @@ async function renderConceptsView() {
               <details class="accordion" ${openAttr}>
                 <summary>상세 이론 · 출제 포인트</summary>
                 <div class="accordion-body">
-                  ${openConcept.examPoint ? `<p style="margin-top:8px;"><strong>출제 포인트:</strong> ${escapeHtml(openConcept.examPoint)}</p>` : ""}
-                  ${openConcept.detail ? `<p style="white-space:pre-wrap;margin-bottom:0;">${escapeHtml(openConcept.detail)}</p>` : ""}
+                  ${
+                    openConcept.examPoint && renderConceptInlineHtml(openConcept.examPoint)
+                      ? `<p class="theory-para" style="margin-top:8px;"><strong class="theory-key">출제 포인트:</strong> ${renderConceptInlineHtml(openConcept.examPoint)}</p>`
+                      : ""
+                  }
+                  ${openConcept.detail ? `<div class="theory-prose">${renderConceptDetailHtml(openConcept.detail)}</div>` : ""}
                 </div>
               </details>
             `
@@ -2056,7 +2063,7 @@ async function renderConceptsView() {
               <details class="accordion" ${openAttr}>
                 <summary>혼동 개념 · 주의사항</summary>
                 <div class="accordion-body">
-                  <p style="margin:8px 0 0;white-space:pre-wrap;">${escapeHtml(openConcept.pitfalls)}</p>
+                  <div class="theory-prose">${renderConceptDetailHtml(openConcept.pitfalls)}</div>
                 </div>
               </details>
             `
@@ -2257,67 +2264,101 @@ async function renderConceptsView() {
       `
       : "";
 
-  // Group visible concepts by Part -> Chapter
+  // Group visible concepts by Part -> Chapter (Accordion by Part)
   const partMap = new Map();
   for (const c of visibleConcepts) {
     const pKey = c.unitId || c.partLabel || "기본";
     const pTitle = state.snapshot.unitMap.get(c.unitId)?.title || c.partLabel || "기본 파트";
     if (!partMap.has(pKey)) {
-      partMap.set(pKey, { partTitle: pTitle, chapters: new Map() });
+      partMap.set(pKey, { partKey: pKey, partTitle: pTitle, chapters: new Map(), totalCount: 0, doneCount: 0 });
     }
     const chKey = c.chapterTitle || c.unitTitle || "단원";
     const partObj = partMap.get(pKey);
+    partObj.totalCount += 1;
+    if (notesMap[c.conceptId]?.completed) partObj.doneCount += 1;
     if (!partObj.chapters.has(chKey)) {
       partObj.chapters.set(chKey, []);
     }
     partObj.chapters.get(chKey).push(c);
   }
 
+  const autoExpandParts = Boolean(query.trim()) || collection !== "all";
+  if (!autoExpandParts && state.conceptForm.filterCollapsedParts.size > 0) {
+    state.conceptForm.filterCollapsedParts.clear();
+  }
   const tocHtml = Array.from(partMap.values())
-    .map(
-      (part) => `
-        <div class="concept-part-heading">${escapeHtml(part.partTitle)}</div>
-        ${Array.from(part.chapters.entries())
-          .map(
-            ([chTitle, items]) => `
-              <section class="concept-chapter-card">
-                <div class="concept-chapter-header">${escapeHtml(chTitle)}</div>
-                ${items
-                  .map((c) => {
-                    const note = notesMap[c.conceptId] || {};
-                    const isDone = Boolean(note.completed);
-                    const hasImg = Array.isArray(c.media) && c.media.length > 0;
-                    const priBadge =
-                      c.priority === "advanced"
-                        ? `<span class="priority-badge advanced">심화</span>`
-                        : `<span class="priority-badge">필수</span>`;
-                    return `
-                      <button class="concept-row-btn ${isDone ? "done" : ""}" type="button" data-open-concept-detail="${escapeHtml(
-                        c.conceptId
-                      )}">
-                        <span class="concept-row-icon" aria-hidden="true">
-                          ${isDone ? svgIcon("check-circle") : svgIcon("book-open")}
-                        </span>
-                        <span style="min-width:0;flex:1;">
-                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                            <span style="font-weight:700;font-size:0.92rem;">${escapeHtml(c.title)}</span>
-                            ${priBadge}
-                            ${hasImg ? `<span class="quiz-tag" style="padding:2px 6px;font-size:0.7rem;">도판</span>` : ""}
-                            ${note.favorite ? `<span style="color:var(--primary);font-size:0.82rem;">★</span>` : ""}
-                          </div>
-                          <div class="concept-row-meta">${escapeHtml(c.shortSummary)}</div>
-                        </span>
-                        <span class="cert-chevron" aria-hidden="true">${CHEVRON_RIGHT_SVG}</span>
-                      </button>
-                    `;
-                  })
-                  .join("")}
-              </section>
-            `
-          )
-          .join("")}
-      `
-    )
+    .map((part) => {
+      const isExpanded = isPartExpanded(part.partKey, {
+        expandedParts: state.conceptForm.expandedParts,
+        filterCollapsedParts: state.conceptForm.filterCollapsedParts,
+        autoExpand: autoExpandParts,
+      });
+      const chapterCount = part.chapters.size;
+      return `
+        <section class="part-accordion-card ${isExpanded ? "open" : ""}">
+          <button
+            class="part-accordion-trigger"
+            type="button"
+            data-toggle-part="${escapeHtml(part.partKey)}"
+            aria-expanded="${isExpanded ? "true" : "false"}"
+          >
+            <span class="part-accordion-icon" aria-hidden="true">${svgIcon("book-open")}</span>
+            <span style="min-width:0;flex:1;">
+              <div class="part-accordion-title">${escapeHtml(part.partTitle)}</div>
+              <div class="part-accordion-sub">${chapterCount}개 단원 · ${part.totalCount}개 개념 · 완료 ${part.doneCount}/${part.totalCount}</div>
+            </span>
+            <span class="part-accordion-chevron" aria-hidden="true">${CHEVRON_RIGHT_SVG}</span>
+          </button>
+          ${
+            isExpanded
+              ? `
+                <div class="part-accordion-body">
+                  ${Array.from(part.chapters.entries())
+                    .map(
+                      ([chTitle, items]) => `
+                        <div class="part-chapter-block">
+                          <div class="concept-chapter-header">${escapeHtml(chTitle)}</div>
+                          ${items
+                            .map((c) => {
+                              const note = notesMap[c.conceptId] || {};
+                              const isDone = Boolean(note.completed);
+                              const hasImg = Array.isArray(c.media) && c.media.length > 0;
+                              const priBadge =
+                                c.priority === "advanced"
+                                  ? `<span class="priority-badge advanced">심화</span>`
+                                  : `<span class="priority-badge">필수</span>`;
+                              return `
+                                <button class="concept-row-btn ${isDone ? "done" : ""}" type="button" data-open-concept-detail="${escapeHtml(
+                                  c.conceptId
+                                )}">
+                                  <span class="concept-row-icon" aria-hidden="true">
+                                    ${isDone ? svgIcon("check-circle") : svgIcon("book-open")}
+                                  </span>
+                                  <span style="min-width:0;flex:1;">
+                                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                      <span style="font-weight:700;font-size:0.92rem;">${escapeHtml(c.title)}</span>
+                                      ${priBadge}
+                                      ${hasImg ? `<span class="quiz-tag" style="padding:2px 6px;font-size:0.7rem;">도판</span>` : ""}
+                                      ${note.favorite ? `<span style="color:var(--primary);font-size:0.82rem;">★</span>` : ""}
+                                    </div>
+                                    <div class="concept-row-meta">${escapeHtml(c.shortSummary)}</div>
+                                  </span>
+                                  <span class="cert-chevron" aria-hidden="true">${CHEVRON_RIGHT_SVG}</span>
+                                </button>
+                              `;
+                            })
+                            .join("")}
+                        </div>
+                      `
+                    )
+                    .join("")}
+                </div>
+              `
+              : ""
+          }
+        </section>
+      `;
+    })
     .join("");
 
   els.main.innerHTML = `
@@ -2410,6 +2451,20 @@ async function renderConceptsView() {
   document.getElementById("btn-concept-resume")?.addEventListener("click", () => {
     if (lastConcept) openDetail(lastConcept.conceptId);
   });
+  for (const btn of els.main.querySelectorAll("[data-toggle-part]")) {
+    btn.addEventListener("click", () => {
+      const pKey = btn.dataset.togglePart;
+      togglePartExpansion(pKey, {
+        expandedParts: state.conceptForm.expandedParts,
+        filterCollapsedParts: state.conceptForm.filterCollapsedParts,
+        autoExpand: autoExpandParts,
+      });
+      Promise.resolve(render()).then(() => {
+        const nextBtn = els.main.querySelector(`[data-toggle-part="${CSS.escape(pKey)}"]`);
+        nextBtn?.focus();
+      });
+    });
+  }
   for (const btn of els.main.querySelectorAll("[data-open-concept-detail]")) {
     btn.addEventListener("click", () => openDetail(btn.dataset.openConceptDetail));
   }
@@ -2418,6 +2473,7 @@ async function renderConceptsView() {
     state.conceptForm.unitId = "";
     state.conceptForm.collection = "all";
     state.conceptForm.query = "";
+    state.conceptForm.filterCollapsedParts.clear();
     render();
   });
 
@@ -2427,6 +2483,7 @@ async function renderConceptsView() {
       state.conceptForm.examId = eid;
       state.conceptForm.unitId = "";
       state.conceptForm.collection = "all";
+      state.conceptForm.filterCollapsedParts.clear();
       state.conceptForm.focusedConceptId = null;
       state.conceptForm.openConceptId = null;
       state.studyForm.examId = eid;
@@ -2441,6 +2498,9 @@ async function renderConceptsView() {
   searchInput?.addEventListener("input", (e) => {
     const pos = e.target.selectionStart;
     state.conceptForm.query = e.target.value;
+    if (!state.conceptForm.query.trim() && state.conceptForm.collection === "all") {
+      state.conceptForm.filterCollapsedParts.clear();
+    }
     render();
     const nextInput = document.getElementById("concept-search-input");
     if (nextInput) {
@@ -2452,6 +2512,9 @@ async function renderConceptsView() {
   for (const btn of els.main.querySelectorAll("[data-concept-col]")) {
     btn.addEventListener("click", () => {
       state.conceptForm.collection = btn.dataset.conceptCol;
+      if (state.conceptForm.collection === "all" && !state.conceptForm.query.trim()) {
+        state.conceptForm.filterCollapsedParts.clear();
+      }
       render();
     });
   }

@@ -191,6 +191,11 @@ Phase 3(시범 검토 및 스키마 구축)과 Phase 4(PWA 기술 스파이크) 
   - `validate_bank.py data/questions/kh/part01_merged.json`: **24/24 verified, ERROR 0 / WARNING 0**
   - Part 01 v1.0.1 E2E 시뮬레이션: **출제 가능 24/24 (차단 0), 검증 개념 6/6, 도판 매칭 6/6**
 
+### 4.6 `v1.3.2` 상세 이론 서식기 · 개념서 파트 아코디언 · Part 01 `v1.0.2` (2026-12-27 실행, Codex 최종 재감사 PASS)
+- **상세 이론 가독성 개선 (`app/js/concepts.js`, `app/js/app.js`, `app/styles/main.css`):** `renderConceptDetailHtml()` 및 `renderConceptInlineHtml()` 신설로 `<!-- concept:KH-... -->` 주석·`### 제목 ###`·멀티라인 `**` 순차 짝짓기(`normalizeBoldBlock`)·XSS 선이스케이프 완성, 개념 카드 상단 `KH-P01-...` 코드 노출 제거.
+- **개념서 파트별 아코디언:** 기본 접힘 상태에서 파트를 누르면 세부 단원·개념이 펼쳐지며, 검색/필터 중 임시 접힘(`filterCollapsedParts`) 분리로 필터 해제 시 기존 `expandedParts` 원상 복구 및 키보드 포커스 복귀, 360px 무공백 장문·번호 항목 넘침 방어(`secOverflow=false`) 확인. Part 01 `part_label` 통일 및 `v1.0.2` 3종 팩 빌드 완료.
+- **자동 검증 및 감사:** `node --check` 11/11, `node --test` **14/14**, `unittest` **18/18**, Part 01 6개념 기호 누출 **0건**, **Codex 최종 재감사 PASS (잔여 결함 0건)**.
+
 ---
 
 ## 5. Phase 3 시범 검토 실측 기록표 (진행 중)

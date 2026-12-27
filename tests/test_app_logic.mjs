@@ -30,8 +30,12 @@ import {
   buildVerifiedConceptCatalog,
   filterConcepts,
   getExamConceptCollections,
+  isPartExpanded,
+  renderConceptDetailHtml,
+  renderConceptInlineHtml,
   renderConceptVisualHtml,
   renderKoreanDiffHtml,
+  togglePartExpansion,
 } from "../app/js/concepts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -738,4 +742,80 @@ test("Exam-tailored concept collections exclude irrelevant categories per certif
   assert.equal(filterConcepts(catalog.concepts, { collection: "table" }).length, 1);
   assert.equal(filterConcepts(catalog.concepts, { collection: "korean_diff" }).length, 1);
   assert.equal(filterConcepts(catalog.concepts, { collection: "diagram" }).length, 1);
+});
+
+test("renderConceptDetailHtml and renderConceptInlineHtml strip closing hashes, multiline bold, internal markers, and escape XSS", () => {
+  const raw = [
+    "<!-- concept:KH-P01-C01-S01 -->",
+    "### 1. 구석기 시대의 도구 발달 ###",
+    "돌을 깨뜨려 만든 **뗀석기**를 사용하였다.",
+    "**신라 진흥왕은",
+    "한강 유역을 차지하였다.**",
+    "- **전기 구석기:** 주먹도끼 사용",
+    "- **후기 구석기:** 슴베찌르개 확산",
+    "1) 구석기는 동굴·막집 이동 생활이다.",
+    "<script>alert('xss')</script>",
+  ].join("\n");
+
+  const html = renderConceptDetailHtml(raw);
+  assert.ok(!html.includes("<!--"));
+  assert.ok(!html.includes("KH-P01-C01-S01"));
+  assert.ok(!html.includes("###"));
+  assert.ok(!html.includes("**"));
+  assert.ok(!html.includes("<script>"));
+  assert.match(html, /<h4 class="theory-subheading">1\. 구석기 시대의 도구 발달<\/h4>/);
+  assert.match(html, /<strong class="theory-key">뗀석기<\/strong>/);
+  assert.match(html, /<strong class="theory-key">신라 진흥왕은<\/strong>/);
+  assert.match(html, /<strong class="theory-key">한강 유역을 차지하였다\.<\/strong>/);
+  assert.match(html, /<ul class="theory-list">/);
+  assert.match(html, /<span class="theory-num-badge">1\)<\/span>/);
+  assert.match(html, /&lt;script&gt;alert/);
+
+  // examPoint inline formatter strips comments, handles bold, and escapes XSS
+  const epHtml = renderConceptInlineHtml("<!-- concept:KH-P01-C01-S01 --> **핵심 출제** <img onerror=alert(1)>");
+  assert.ok(!epHtml.includes("<!--"));
+  assert.ok(!epHtml.includes("**"));
+  assert.ok(!epHtml.includes("<img"));
+  assert.match(epHtml, /<strong class="theory-key">핵심 출제<\/strong>/);
+  assert.match(epHtml, /&lt;img onerror=alert\(1\)&gt;/);
+
+  // Adjacent lines with independent bold spans MUST preserve open/close order (Codex recheck regression)
+  const adjacentRaw = "**부여**의 제천 행사는\n영고이고 **고구려**는 동맹이다.";
+  const adjacentHtml = renderConceptDetailHtml(adjacentRaw);
+  assert.ok(!adjacentHtml.includes("**"));
+  assert.match(adjacentHtml, /<strong class="theory-key">부여<\/strong>의 제천 행사는/);
+  assert.match(adjacentHtml, /영고이고 <strong class="theory-key">고구려<\/strong>는 동맹이다\./);
+  assert.ok(!adjacentHtml.includes('<strong class="theory-key">영고이고'));
+
+  // Mixed single-line + multi-line + single-line bold in the same paragraph
+  const mixedRaw = "**고구려**는 **태조왕 때\n옥저를 복속**하고 **고국천왕** 때 진대법을 실시했다.";
+  const mixedHtml = renderConceptDetailHtml(mixedRaw);
+  assert.ok(!mixedHtml.includes("**"));
+  assert.match(mixedHtml, /<strong class="theory-key">고구려<\/strong>는 <strong class="theory-key">태조왕 때<\/strong>/);
+  assert.match(mixedHtml, /<strong class="theory-key">옥저를 복속<\/strong>하고 <strong class="theory-key">고국천왕<\/strong>/);
+});
+
+test("Part accordion toggling during search/filter preserves original expandedParts after filter clear", () => {
+  const expandedParts = new Set(["part-2"]);
+  const filterCollapsedParts = new Set();
+
+  // Baseline: part-1 collapsed, part-2 expanded
+  assert.equal(isPartExpanded("part-1", { expandedParts, filterCollapsedParts, autoExpand: false }), false);
+  assert.equal(isPartExpanded("part-2", { expandedParts, filterCollapsedParts, autoExpand: false }), true);
+
+  // Active search/filter: auto-expanded -> clicking part-1 collapses ONLY in temporary filter set
+  assert.equal(isPartExpanded("part-1", { expandedParts, filterCollapsedParts, autoExpand: true }), true);
+  togglePartExpansion("part-1", { expandedParts, filterCollapsedParts, autoExpand: true });
+  assert.equal(isPartExpanded("part-1", { expandedParts, filterCollapsedParts, autoExpand: true }), false);
+  assert.equal(expandedParts.has("part-1"), false); // original Set untouched!
+
+  // Clicking part-1 again while filtered re-expands it without mutating expandedParts
+  togglePartExpansion("part-1", { expandedParts, filterCollapsedParts, autoExpand: true });
+  assert.equal(isPartExpanded("part-1", { expandedParts, filterCollapsedParts, autoExpand: true }), true);
+  assert.equal(expandedParts.has("part-1"), false);
+
+  // Clearing search/filter restores exact original expandedParts state
+  filterCollapsedParts.clear();
+  assert.equal(isPartExpanded("part-1", { expandedParts, filterCollapsedParts, autoExpand: false }), false);
+  assert.equal(isPartExpanded("part-2", { expandedParts, filterCollapsedParts, autoExpand: false }), true);
 });

@@ -589,6 +589,182 @@ export function filterConcepts(concepts, options = {}) {
 }
 
 /**
+ * Part accordion state helpers (pure functions for deterministic filter/search restore).
+ * During active search/filter (`autoExpand === true`), part toggles write ONLY to
+ * `filterCollapsedParts` so the user's original `expandedParts` state is preserved
+ * intact once search/filter is cleared.
+ */
+export function isPartExpanded(partKey, { expandedParts, filterCollapsedParts, autoExpand }) {
+  if (autoExpand) {
+    return !(filterCollapsedParts && filterCollapsedParts.has(partKey));
+  }
+  return Boolean(expandedParts && expandedParts.has(partKey));
+}
+
+export function togglePartExpansion(partKey, { expandedParts, filterCollapsedParts, autoExpand }) {
+  if (autoExpand) {
+    if (!filterCollapsedParts) return;
+    if (filterCollapsedParts.has(partKey)) {
+      filterCollapsedParts.delete(partKey);
+    } else {
+      filterCollapsedParts.add(partKey);
+    }
+    return;
+  }
+  if (!expandedParts) return;
+  if (expandedParts.has(partKey)) {
+    expandedParts.delete(partKey);
+  } else {
+    expandedParts.add(partKey);
+  }
+}
+
+/**
+ * Formats textbook theory prose cleanly for mobile reading & memorization:
+ * - Strips internal HTML comment markers (e.g. <!-- concept:KH-P01-C01-S01 -->)
+ * - Escapes HTML first (XSS-safe), then converts markdown headings (### / ### ... ###),
+ *   bullets (-), numbered items (1)), and single/multi-line bold keywords (**...**)
+ *   into clean semantic HTML.
+ */
+function stripInternalMarkers(rawText) {
+  return String(rawText || "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/^\s*(?:concept\s*:\s*)?[A-Z]{2,4}-P\d{2}-C\d{2}-S\d{2}\s*$/gm, "")
+    .trim();
+}
+
+const RE_STRUCTURAL_LINE = /^\s*(?:$|#{1,6}\s|[-*•]\s|\d+[.)]\s)/;
+
+function normalizeBoldBlock(block) {
+  let out = "";
+  let idx = 0;
+  while (idx < block.length) {
+    const open = block.indexOf("**", idx);
+    if (open === -1) {
+      out += block.slice(idx);
+      break;
+    }
+    const close = block.indexOf("**", open + 2);
+    if (close === -1) {
+      out += block.slice(idx);
+      break;
+    }
+    out += block.slice(idx, open);
+    const inner = block.slice(open + 2, close);
+    if (!inner.trim()) {
+      out += `**${inner}**`;
+    } else if (/[\r\n]/.test(inner)) {
+      out += inner
+        .split(/\r?\n/)
+        .map((seg) => (seg.trim() ? `**${seg.trim()}**` : ""))
+        .join("\n");
+    } else {
+      out += `**${inner}**`;
+    }
+    idx = close + 2;
+  }
+  return out;
+}
+
+function normalizeMultilineBold(text) {
+  const lines = text.split(/\r?\n/);
+  const result = [];
+  let paraBuf = [];
+
+  const flushPara = () => {
+    if (paraBuf.length > 0) {
+      result.push(normalizeBoldBlock(paraBuf.join("\n")));
+      paraBuf = [];
+    }
+  };
+
+  for (const line of lines) {
+    if (RE_STRUCTURAL_LINE.test(line)) {
+      flushPara();
+      result.push(line);
+    } else {
+      paraBuf.push(line);
+    }
+  }
+  flushPara();
+  return result.join("\n");
+}
+
+function formatTheoryInlineHtml(str) {
+  let safe = escapeHtml(str);
+  safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong class="theory-key">$1</strong>');
+  safe = safe.replace(/`([^`\n]+)`/g, "$1");
+  return safe;
+}
+
+export function renderConceptInlineHtml(rawText) {
+  const cleaned = stripInternalMarkers(rawText);
+  if (!cleaned) return "";
+  const singleLine = cleaned
+    .replace(/\s*\r?\n\s*/g, " ")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/\s+#{1,6}$/, "")
+    .trim();
+  return formatTheoryInlineHtml(singleLine);
+}
+
+export function renderConceptDetailHtml(rawText) {
+  if (!rawText) return "";
+  const cleaned = stripInternalMarkers(rawText);
+  if (!cleaned) return "";
+
+  const normalized = normalizeMultilineBold(cleaned);
+  const lines = normalized.split(/\r?\n/);
+  const out = [];
+  let listItems = [];
+
+  const flushList = () => {
+    if (listItems.length > 0) {
+      out.push(`<ul class="theory-list">${listItems.join("")}</ul>`);
+      listItems = [];
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+
+    const headMatch = /^#{1,6}\s+(.+?)(?:\s+#{1,6})?$/.exec(line);
+    if (headMatch) {
+      flushList();
+      out.push(`<h4 class="theory-subheading">${formatTheoryInlineHtml(headMatch[1].trim())}</h4>`);
+      continue;
+    }
+
+    const bulletMatch = /^[-*•]\s+(.+)$/.exec(line);
+    if (bulletMatch) {
+      listItems.push(`<li>${formatTheoryInlineHtml(bulletMatch[1].trim())}</li>`);
+      continue;
+    }
+
+    const numMatch = /^(\d+[.)])\s+(.+)$/.exec(line);
+    if (numMatch) {
+      flushList();
+      out.push(
+        `<p class="theory-num-item"><span class="theory-num-badge">${escapeHtml(
+          numMatch[1]
+        )}</span><span>${formatTheoryInlineHtml(numMatch[2].trim())}</span></p>`
+      );
+      continue;
+    }
+
+    flushList();
+    out.push(`<p class="theory-para">${formatTheoryInlineHtml(line)}</p>`);
+  }
+
+  flushList();
+  return out.join("");
+}
+
+/**
  * Renders comparison tables that stay tabular on wide screens and auto-stack into vertical cards on 360px mobile.
  */
 export function renderResponsiveTableHtml(table) {
