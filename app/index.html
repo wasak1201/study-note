@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#F7F8FA" id="meta-theme-color" />
+  <meta name="theme-color" content="#F7F5F0" id="meta-theme-color" />
   <title>합격노트 (StudyNote)</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
@@ -12,36 +12,45 @@
 </head>
 <body data-font-scale="2" data-theme="light">
   <div id="app" class="app-shell">
-    <!-- Top Header -->
+    <!-- 1-Line Fixed Top Bar (56px) -->
     <header id="top-bar" class="top-bar">
       <div class="top-bar-inner">
         <div class="top-bar-left">
           <button id="btn-back" class="icon-btn-ghost hidden" type="button" aria-label="뒤로가기">
             <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-arrow-left"/></svg>
           </button>
-          <h1 id="header-title" class="header-title">합격노트</h1>
-          <button id="btn-header-jump" class="jump-trigger hidden" type="button" aria-label="항목 빠른 이동">
-            <span id="header-jump-text">1 / 10</span>
-            <svg class="ico ico-sm" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-chevron-down"/></svg>
+          <button id="btn-cert-switcher" class="cert-dropdown-btn" type="button" aria-label="자격증 선택">
+            <span id="top-cert-icon" class="cert-dropdown-icon" aria-hidden="true">
+              <svg class="ico ico-sm" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-book-open"/></svg>
+            </span>
+            <span id="top-cert-name" class="cert-dropdown-label">합격노트</span>
+            <svg class="ico ico-xs" viewBox="0 0 24 24" aria-hidden="true"><use href="./icons/sprite.svg#icon-chevron-down"/></svg>
           </button>
-          <span id="streak-pill" class="streak-pill hidden" title="연속 학습일">연속 0일</span>
+          <h1 id="header-title" class="header-title hidden">합격노트</h1>
+          <button id="btn-header-jump" class="jump-trigger hidden" type="button" aria-label="문항 빠른 이동">
+            <span id="header-jump-text">1 / 10</span>
+            <svg class="ico ico-xs" viewBox="0 0 24 24" aria-hidden="true"><use href="./icons/sprite.svg#icon-chevron-down"/></svg>
+          </button>
         </div>
         <div class="top-bar-right">
           <div id="quiz-top-actions" class="quiz-top-actions hidden">
-            <span id="quiz-timer-pill" class="timer-pill hidden"></span>
-            <span id="quiz-counter-pill" class="counter-pill hidden">1 / 10</span>
-            <button id="btn-top-fav" class="icon-btn-ghost" type="button" aria-label="즐겨찾기"></button>
-            <button id="btn-top-report" class="icon-btn-ghost" type="button" aria-label="오류 신고">
+            <span id="quiz-timer-pill" class="timer-pill hidden">00:00</span>
+            <button id="btn-mock-submit-top" class="btn btn-primary btn-xs hidden" type="button">제출</button>
+            <button id="btn-top-report" class="icon-btn-ghost" type="button" aria-label="오류 신고" title="오류 신고">
               <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-flag"/></svg>
             </button>
           </div>
-          <span id="offline-badge" class="status-pill" title="오프라인 준비 상태">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span id="offline-badge-text">확인 중</span>
-          </span>
-          <button id="btn-open-settings" class="icon-btn-ghost" type="button" aria-label="설정 열기">
-            <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-settings"/></svg>
-          </button>
+          <div id="global-top-actions" class="global-top-actions">
+            <button id="btn-open-settings" class="icon-btn-ghost" type="button" aria-label="팩 관리" title="팩 관리">
+              <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-package"/></svg>
+            </button>
+            <button id="btn-open-search" class="icon-btn-ghost" type="button" aria-label="검색" title="검색">
+              <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-search"/></svg>
+            </button>
+            <button id="btn-top-theme" class="icon-btn-ghost" type="button" aria-label="다크 모드 전환" title="다크 모드">
+              <svg id="top-theme-ico" class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-moon"/></svg>
+            </button>
+          </div>
         </div>
       </div>
       <div id="quiz-progress-track" class="top-progress-track hidden" aria-hidden="true">
@@ -52,11 +61,11 @@
     <!-- Main Scrollable Content -->
     <main id="main-content" class="main-content" aria-live="polite"></main>
 
-    <!-- Fixed Bottom Action Bar (Quiz & Textbook Mode) -->
-    <div id="quiz-bottom-bar" class="quiz-bottom-bar hidden"></div>
+    <!-- Fixed Bottom Quiz Control Dock (Positioned Directly Above Bottom 4-Tab Nav) -->
+    <div id="quiz-bottom-bar" class="quiz-control-dock hidden" role="toolbar" aria-label="문제 풀이 조작"></div>
 
-    <!-- Bottom 5-Tab Navigation (홈 / 개념서 / 문제 / 복습 / 통계) -->
-    <nav id="bottom-nav" class="bottom-nav" aria-label="주요 메뉴">
+    <!-- Bottom Fixed 4-Tab Navigation (홈 · 개념 · 퀴즈 · 암기요약) -->
+    <nav id="bottom-nav" class="bottom-nav cols-4" aria-label="주요 메뉴">
       <button class="nav-btn active" data-tab="home" type="button">
         <span class="nav-icon" aria-hidden="true">
           <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-home"/></svg>
@@ -67,33 +76,61 @@
         <span class="nav-icon" aria-hidden="true">
           <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-book-open"/></svg>
         </span>
-        <span class="nav-label">개념서</span>
+        <span class="nav-label">개념</span>
       </button>
       <button class="nav-btn" data-tab="study" type="button">
         <span class="nav-icon" aria-hidden="true">
           <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-clipboard-check"/></svg>
         </span>
-        <span class="nav-label">문제</span>
+        <span class="nav-label">퀴즈</span>
       </button>
-      <button class="nav-btn" data-tab="review" type="button">
+      <button class="nav-btn" data-tab="summary" type="button">
         <span class="nav-icon" aria-hidden="true">
-          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-refresh"/></svg>
+          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-pin"/></svg>
         </span>
-        <span class="nav-label">복습</span>
-      </button>
-      <button class="nav-btn" data-tab="stats" type="button">
-        <span class="nav-icon" aria-hidden="true">
-          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-bar-chart"/></svg>
-        </span>
-        <span class="nav-label">통계</span>
+        <span class="nav-label">암기요약</span>
       </button>
     </nav>
   </div>
 
-  <!-- Offline Printable PDF Sheet (Custom Memorization Notes) -->
+  <!-- Hidden Local ZIP Picker (100% Client-Side, Never Uploaded) -->
+  <input id="global-zip-input" type="file" accept=".zip,.studynote.zip" class="hidden" />
+
+  <!-- Offline Printable A4 PDF Sheet (암기요약) -->
   <div id="print-sheet" class="print-sheet" aria-hidden="true"></div>
 
-  <!-- Jump Picker Modal (Quiz 7/10 ▾ & Textbook Chapter ▾) -->
+  <!-- Certification Switcher Bottom Sheet -->
+  <div id="cert-sheet-modal" class="modal modal-sheet hidden" role="dialog" aria-modal="true" aria-label="자격증 선택">
+    <div class="modal-backdrop" data-close-modal="cert-sheet-modal"></div>
+    <div class="modal-card sheet-card">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="modal-header">
+        <span class="modal-title">자격증 선택 · 팩 추가</span>
+        <button class="icon-btn-ghost" type="button" data-close-modal="cert-sheet-modal" aria-label="닫기">✕</button>
+      </div>
+      <div id="cert-sheet-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Debounced Global Search Modal -->
+  <div id="search-modal" class="modal modal-top hidden" role="dialog" aria-modal="true" aria-label="통합 검색">
+    <div class="modal-backdrop" data-close-modal="search-modal"></div>
+    <div class="modal-card modal-tall">
+      <div class="modal-header">
+        <span id="search-modal-title" class="modal-title">개념 · 문제 빠른 검색</span>
+        <button class="icon-btn-ghost" type="button" data-close-modal="search-modal" aria-label="닫기">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="search-bar-box">
+          <svg class="ico ico-sm search-bar-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="./icons/sprite.svg#icon-search"/></svg>
+          <input id="global-search-input" class="text-input search-bar-input" type="search" placeholder="키워드, 시대, 용어, 문제 본문 검색..." autocomplete="off" />
+        </div>
+        <div id="global-search-results" class="search-results-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Jump Picker Modal (Quiz 7/20 ▾) -->
   <div id="jump-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="빠른 이동">
     <div class="modal-backdrop" data-close-modal="jump-modal"></div>
     <div class="modal-card">
@@ -108,19 +145,26 @@
   <!-- Toast Banner -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <!-- Image Zoom Modal -->
-  <div id="image-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="이미지 확대 보기">
+  <!-- Fullscreen Zoom Viewer Modal (100% / 150% / 200% + Scroll Pan) -->
+  <div id="image-modal" class="modal modal-fullscreen hidden" role="dialog" aria-modal="true" aria-label="자료 확대 보기">
     <div class="modal-backdrop" data-close-modal="image-modal"></div>
-    <div class="modal-card modal-image-card">
+    <div class="modal-card modal-fullscreen-card">
       <div class="modal-header">
         <span id="image-modal-caption" class="modal-title">자료 확대</span>
+        <div class="zoom-controls" role="group" aria-label="확대 배율">
+          <button class="zoom-btn active" type="button" data-zoom-scale="100">100%</button>
+          <button class="zoom-btn" type="button" data-zoom-scale="150">150%</button>
+          <button class="zoom-btn" type="button" data-zoom-scale="200">200%</button>
+        </div>
         <button class="icon-btn-ghost" type="button" data-close-modal="image-modal" aria-label="닫기">✕</button>
       </div>
-      <div class="modal-image-body">
-        <img id="image-modal-img" src="" alt="" />
-        <div id="image-modal-svg" class="modal-svg-wrap hidden"></div>
-        <p id="image-modal-alt" class="diagram-alt hidden"></p>
+      <div id="image-zoom-stage" class="modal-zoom-stage">
+        <div id="image-zoom-inner" class="modal-zoom-inner" style="width:100%;">
+          <img id="image-modal-img" src="" alt="" />
+          <div id="image-modal-svg" class="modal-svg-wrap hidden"></div>
+        </div>
       </div>
+      <p id="image-modal-alt" class="diagram-alt modal-zoom-alt hidden"></p>
     </div>
   </div>
 

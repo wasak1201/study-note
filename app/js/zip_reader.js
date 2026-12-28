@@ -30,6 +30,13 @@ async function inflateRawBytes(compressedBytes) {
   return new Uint8Array(ab);
 }
 
+function normalizeZipPath(rawName) {
+  return String(rawName || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .replace(/^\.\//, "");
+}
+
 async function parseZipNative(arrayBuffer) {
   const bytes = new Uint8Array(arrayBuffer);
   const view = new DataView(arrayBuffer);
@@ -65,10 +72,11 @@ async function parseZipNative(arrayBuffer) {
     const commentLen = view.getUint16(ptr + 32, true);
     const localHeaderOffset = view.getUint32(ptr + 42, true);
 
-    const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    const rawName = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    const name = normalizeZipPath(rawName);
     ptr += 46 + nameLen + extraLen + commentLen;
 
-    if (name.endsWith("/")) continue;
+    if (!name || name.endsWith("/")) continue;
 
     // Read Local File Header
     if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
@@ -101,8 +109,10 @@ export async function readZipFile(file) {
   if (JSZipLib) {
     const zip = await JSZipLib.loadAsync(arrayBuffer);
     const files = new Map();
-    for (const [name, entry] of Object.entries(zip.files)) {
+    for (const [rawName, entry] of Object.entries(zip.files)) {
       if (entry.dir) continue;
+      const name = normalizeZipPath(rawName);
+      if (!name) continue;
       const u8 = await entry.async("uint8array");
       files.set(name, u8);
     }

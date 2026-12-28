@@ -13,7 +13,7 @@ import {
   makeMediaKey,
   makePassageKey,
 } from "./constants.js";
-import { checkQuestionEligibility } from "./guard.js";
+import { checkQuestionEligibility, isRevisionReported } from "./guard.js";
 import { findPastExamDuplicate, getUserPastPackId } from "./past_exam.js";
 
 let dbPromise = null;
@@ -218,6 +218,7 @@ export async function loadSnapshot() {
 
   return {
     packs,
+    packMap: new Map(packs.map((p) => [p.pack_id, p])),
     questions,
     concepts,
     storedConceptMap: new Map(concepts.map((c) => [c.concept_id, c])),
@@ -391,13 +392,15 @@ export async function importPackAtomic(parsedPack) {
     }
     const existingPack = await reqToPromise(packStore.get(manifest.pack_id));
     if (existingPack) {
-      validatePackTypeAndContents({
-        manifest,
-        questions,
-        concepts,
-        expectedPackType,
-        existingPack,
-      });
+      if (manifest.pack_format !== "standard_cert_zip") {
+        validatePackTypeAndContents({
+          manifest,
+          questions,
+          concepts,
+          expectedPackType,
+          existingPack,
+        });
+      }
       const cmp = compareSemver(manifest.pack_version, existingPack.pack_version);
       if (cmp === null || cmp < 0) {
         throw new Error(
@@ -893,16 +896,35 @@ export async function recordSubmissionAtomic({
     const targetStandardsByExam = buildTargetStandardsByExam(allPacks, {
       target_standards_by_exam: stdRow?.value,
     });
+    const packObj = allPacks.find((p) => p.pack_id === question._pack_id);
+    const isPersonalCertZip =
+      packObj?.pack_format === "standard_cert_zip" || question._pack_format === "standard_cert_zip";
 
-    const guard = checkQuestionEligibility(question, {
-      tombstoneKeys,
-      progress: existingProgress || null,
-      passageMap,
-      mediaKeys,
-      todayKst,
-      tombstoneMeta,
-      targetStandardsByExam,
-    });
+    let guard;
+    if (isPersonalCertZip) {
+      const tombKey = `${question.id}::${question.revision}`;
+      if (tombstoneKeys.has(tombKey)) {
+        guard = { eligible: false, code: "TOMBSTONED", reason: "사용 중지(회수)된 문항 판입니다." };
+      } else if (isRevisionReported(existingProgress || null, question.revision)) {
+        guard = {
+          eligible: false,
+          code: "LOCAL_REPORTED",
+          reason: `이 판(rev.${question.revision})은 오류 신고되어 현재 기기에서 숨김 처리되었습니다.`,
+        };
+      } else {
+        guard = { eligible: true, code: "OK", reason: "개인 ZIP 출제 가능" };
+      }
+    } else {
+      guard = checkQuestionEligibility(question, {
+        tombstoneKeys,
+        progress: existingProgress || null,
+        passageMap,
+        mediaKeys,
+        todayKst,
+        tombstoneMeta,
+        targetStandardsByExam,
+      });
+    }
 
     if (!guard.eligible) {
       return { status: "blocked", guard };
@@ -1070,6 +1092,234 @@ export async function toggleFavoriteAtomic(question) {
     store.put(updated);
     await txDone(tx);
     return nextFav;
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+export async function toggleQuestionSummaryPinAtomic(question) {
+  const db = await openDB();
+  const tx = db.transaction("study_progress", "readwrite");
+  try {
+    const store = tx.objectStore("study_progress");
+    const prev = await reqToPromise(store.get(question.id));
+    const nextPinned = !(prev && (prev.pinned_summary || prev.favorite));
+    const updated = {
+      question_id: question.id,
+      exam_id: question.exam_id,
+      unit_id: question.unit_id,
+      attempts: 0,
+      correct_count: 0,
+      wrong_count: 0,
+      partial_count: 0,
+      unresolved: false,
+      review_level: 0,
+      next_review_date: null,
+      last_result: null,
+      last_studied_date: null,
+      reports_by_revision: {},
+      last_revision: question.revision || 1,
+      ...(prev || {}),
+      favorite: nextPinned,
+      pinned_summary: nextPinned,
+      pinned_updated_at: getKstIsoNow(),
+    };
+    store.put(updated);
+    await txDone(tx);
+    return nextPinned;
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+/**
+ * Atomically grades and records an entire Mock Exam session in bulk.
+ * Wrong/unanswered items are automatically added to Leitner wrong-note review.
+ */
+export async function recordMockSubmissionBulkAtomic({
+  sessionId,
+  questionIds,
+  questionRevisions = {},
+  mockAnswers = {},
+  activeSessionUpdate = null,
+}) {
+  const db = await openDB();
+  const todayKst = getKstDateString();
+  const nowIso = getKstIsoNow();
+
+  const tx = db.transaction(
+    ["packs", "questions", "study_progress", "study_logs", "settings"],
+    "readwrite"
+  );
+
+  try {
+    const qStore = tx.objectStore("questions");
+    const progStore = tx.objectStore("study_progress");
+    const logStore = tx.objectStore("study_logs");
+    const setStore = tx.objectStore("settings");
+
+    const backupRow = await reqToPromise(setStore.get("backup_meta"));
+    let addedLogs = 0;
+    const bulkResults = {};
+    let correctCount = 0;
+    let wrongCount = 0;
+    let unansweredCount = 0;
+
+    for (let idx = 0; idx < questionIds.length; idx++) {
+      const qid = questionIds[idx];
+      const question = await reqToPromise(qStore.get(qid));
+      if (!question) continue;
+
+      const selectedChoiceId = mockAnswers[idx] || null;
+      let authoritativeResult = "wrong";
+      let gradingMode = question.question_type === "mcq" ? "auto_mcq" : "self_check";
+
+      if (!selectedChoiceId) {
+        unansweredCount++;
+        authoritativeResult = "wrong";
+      } else if (question.question_type === "mcq") {
+        authoritativeResult =
+          selectedChoiceId === question.answer?.correct_choice_id ? "correct" : "wrong";
+      } else {
+        authoritativeResult = ["correct", "partial", "wrong"].includes(selectedChoiceId)
+          ? selectedChoiceId
+          : "wrong";
+        gradingMode = question.question_type === "composite" ? "composite" : "self_check";
+      }
+
+      if (authoritativeResult === "correct") correctCount++;
+      else wrongCount++;
+
+      bulkResults[idx] = {
+        result: authoritativeResult,
+        selectedChoiceId: question.question_type === "mcq" ? selectedChoiceId : null,
+        gradingMode,
+        revision: Number(questionRevisions[qid] || question.revision || 1),
+        unanswered: !selectedChoiceId,
+      };
+
+      const submitKey = `${sessionId}::${idx}`;
+      const existingLog = await reqToPromise(logStore.get(submitKey));
+      if (existingLog) continue;
+
+      const existingProgress = await reqToPromise(progStore.get(qid));
+      const prev = existingProgress || {
+        question_id: question.id,
+        exam_id: question.exam_id,
+        unit_id: question.unit_id,
+        attempts: 0,
+        correct_count: 0,
+        wrong_count: 0,
+        partial_count: 0,
+        unresolved: false,
+        review_level: 0,
+        next_review_date: null,
+        last_result: null,
+        last_studied_date: null,
+        favorite: false,
+        reports_by_revision: {},
+        last_revision: question.revision || 1,
+      };
+
+      const isFirstAttempt = prev.attempts === 0;
+      let unresolved = prev.unresolved;
+      let reviewLevel = prev.review_level || 0;
+      let nextReviewDate = prev.next_review_date;
+
+      if (authoritativeResult === "wrong" || authoritativeResult === "partial") {
+        unresolved = true;
+        reviewLevel = 0;
+        nextReviewDate = addDaysKst(todayKst, 1);
+      } else if (
+        authoritativeResult === "correct" &&
+        prev.next_review_date &&
+        todayKst >= prev.next_review_date &&
+        prev.last_studied_date !== todayKst
+      ) {
+        if (reviewLevel === 0) {
+          reviewLevel = 1;
+          unresolved = true;
+          nextReviewDate = addDaysKst(todayKst, 3);
+        } else if (reviewLevel === 1) {
+          reviewLevel = 2;
+          unresolved = false;
+          nextReviewDate = addDaysKst(todayKst, 7);
+        } else {
+          reviewLevel = 3;
+          unresolved = false;
+          nextReviewDate = null;
+        }
+      }
+
+      progStore.put({
+        ...prev,
+        exam_id: question.exam_id,
+        unit_id: question.unit_id,
+        attempts: prev.attempts + 1,
+        correct_count: prev.correct_count + (authoritativeResult === "correct" ? 1 : 0),
+        wrong_count: prev.wrong_count + (authoritativeResult === "wrong" ? 1 : 0),
+        partial_count: (prev.partial_count || 0) + (authoritativeResult === "partial" ? 1 : 0),
+        unresolved,
+        review_level: reviewLevel,
+        next_review_date: nextReviewDate,
+        last_result: authoritativeResult,
+        last_studied_date: todayKst,
+        last_studied_at: nowIso,
+        last_revision: question.revision || 1,
+      });
+
+      logStore.put({
+        submit_key: submitKey,
+        session_id: sessionId,
+        item_index: idx,
+        question_id: question.id,
+        revision: question.revision || 1,
+        exam_id: question.exam_id,
+        unit_id: question.unit_id,
+        result: authoritativeResult,
+        grading_mode: gradingMode,
+        selected_choice_id: question.question_type === "mcq" ? selectedChoiceId : null,
+        is_first_attempt: isFirstAttempt,
+        date_kst: todayKst,
+        submitted_at: nowIso,
+      });
+      addedLogs++;
+    }
+
+    if (activeSessionUpdate) {
+      setStore.put({
+        key: "active_session",
+        value: {
+          ...activeSessionUpdate,
+          mock_submitted: true,
+          results: bulkResults,
+        },
+        updated_at: nowIso,
+      });
+    }
+
+    const prevBackupMeta = backupRow?.value || { last_backup_at: null, answers_since_backup: 0 };
+    setStore.put({
+      key: "backup_meta",
+      value: {
+        ...prevBackupMeta,
+        answers_since_backup: (prevBackupMeta.answers_since_backup || 0) + addedLogs,
+      },
+      updated_at: nowIso,
+    });
+
+    await txDone(tx);
+    const total = questionIds.length;
+    return {
+      total,
+      correctCount,
+      wrongCount,
+      unansweredCount,
+      accuracy: total > 0 ? Math.round((correctCount / total) * 1000) / 10 : 0,
+      results: bulkResults,
+    };
   } catch (err) {
     safeAbort(tx);
     throw err;

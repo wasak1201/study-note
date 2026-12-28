@@ -34,9 +34,17 @@ import {
   renderConceptDetailHtml,
   renderConceptInlineHtml,
   renderConceptVisualHtml,
+  renderFormulaClozeHtml,
   renderKoreanDiffHtml,
   togglePartExpansion,
 } from "../app/js/concepts.js";
+import {
+  buildSummaryPrintHtml,
+  detectZipPackFormat,
+  getInstalledCerts,
+  gradeMockExamBulk,
+  parseStandardCertZipEntries,
+} from "../app/js/pack_parser.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -818,4 +826,145 @@ test("Part accordion toggling during search/filter preserves original expandedPa
   filterCollapsedParts.clear();
   assert.equal(isPartExpanded("part-1", { expandedParts, filterCollapsedParts, autoExpand: false }), false);
   assert.equal(isPartExpanded("part-2", { expandedParts, filterCollapsedParts, autoExpand: false }), true);
+});
+
+test("v1.4.0 Standard Multi-Cert ZIP parser auto-registers new certs, resolves assets, and allows personal raw packs", () => {
+  const enc = new TextEncoder();
+  const files = new Map([
+    [
+      "manifest.json",
+      enc.encode(
+        JSON.stringify({
+          cert_id: "custom-elec",
+          name: "전기기사 필기",
+          icon: "⚡",
+          accent_color: "#2C5E4F",
+          study_type: "formula_spec",
+        })
+      ),
+    ],
+    [
+      "raw/textbooks/ch01.json",
+      enc.encode(
+        JSON.stringify({
+          chapter: "ch01",
+          chapter_id: "EL-P01-C01",
+          part_label: "Part 01 · 회로이론",
+          title: "01. 옴의 법칙과 전력",
+          concepts: [
+            {
+              concept_id: "EL-P01-C01-S01",
+              title: "01-1. 기본 전력 공식",
+              core_flow: "전력 P는 전압 V와 전류 I의 곱이다.",
+              spec_blanks: [{ label: "유효전력 단위", answer: "W (와트)" }],
+              media: [{ path: "photos/circuit.png", caption: "직렬 회로" }],
+            },
+          ],
+        })
+      ),
+    ],
+    [
+      "raw/questions/ch01_batch01.json",
+      enc.encode(
+        JSON.stringify({
+          chapter: "ch01",
+          questions: [
+            {
+              id: "EL-0001",
+              revision: 1,
+              unit_id: "el_part1",
+              concept_ids: ["EL-P01-C01-S01"],
+              stem: "저항 R에 전류 I가 흐를 때 소비전력 공식은?",
+              choices: [
+                { id: "A", text: "I²R" },
+                { id: "B", text: "I/R" },
+              ],
+              answer: { grading_mode: "auto_mcq", correct_choice_id: "A" },
+              explanation: { core: "줄의 법칙에 의해 P = I²R 이다." },
+              status: "needs_review",
+            },
+          ],
+        })
+      ),
+    ],
+    ["assets/photos/circuit.png", new Uint8Array([137, 80, 78, 71])],
+  ]);
+
+  assert.equal(detectZipPackFormat(files), "standard_cert_zip");
+  const parsed = parseStandardCertZipEntries(files);
+  assert.equal(parsed.manifest.cert_id, "custom-elec");
+  assert.equal(parsed.manifest.study_type, "formula_spec");
+  assert.equal(parsed.manifest.accent_color, "#2C5E4F");
+  assert.equal(parsed.concepts.length, 1);
+  assert.equal(parsed.concepts[0].media[0].path, "assets/photos/circuit.png");
+  assert.equal(parsed.questions.length, 1);
+
+  const snap = {
+    packs: [parsed.manifest],
+    packMap: new Map([[parsed.manifest.pack_id, parsed.manifest]]),
+    questions: parsed.questions.map((q) => ({ ...q, _pack_id: parsed.manifest.pack_id, _pack_version: "1.0.0" })),
+    concepts: parsed.concepts.map((c) => ({ ...c, _pack_id: parsed.manifest.pack_id, _pack_version: "1.0.0" })),
+    storedConceptMap: new Map(
+      parsed.concepts.map((c) => [c.concept_id, { ...c, _pack_id: parsed.manifest.pack_id, _pack_version: "1.0.0" }])
+    ),
+    progressList: [],
+    progressMap: new Map(),
+    logs: [],
+    tombstones: [],
+    tombstoneKeys: new Set(),
+    tombstoneMeta: { generation: 0, pc_confirmed: true, by_exam: {} },
+    passageMap: new Map(),
+    unitMap: new Map(parsed.units.map((u) => [u.unit_id, u])),
+    mediaKeys: new Set(),
+    targetStandardsByExam: new Map(),
+  };
+
+  // Auto-registered without code edits
+  const certs = getInstalledCerts(snap);
+  assert.equal(certs.length, 1);
+  assert.equal(certs[0].cert_id, "custom-elec");
+  assert.equal(certs[0].study_type, "formula_spec");
+
+  // Personal standard ZIP questions & concepts load cleanly without false hard-guard block
+  const part = partitionQuestionsByGuard(snap, "custom-elec");
+  assert.equal(part.eligible.length, 1);
+  const catalog = buildVerifiedConceptCatalog(snap);
+  assert.equal(catalog.concepts.length, 1);
+  assert.equal(catalog.concepts[0].studyType, "formula_spec");
+
+  // Formula spec blank cloze card renders masked by default and reveals on toggle
+  const clozeClosed = renderFormulaClozeHtml(catalog.concepts[0].visual.specBlanks, new Set());
+  assert.match(clozeClosed, /탭하여 수치 확인/);
+  assert.ok(!clozeClosed.includes("W (와트)"));
+  const clozeOpen = renderFormulaClozeHtml(catalog.concepts[0].visual.specBlanks, new Set([0]));
+  assert.match(clozeOpen, /W \(와트\)/);
+});
+
+test("v1.4.0 Mock exam bulk grader and A4 Summary print builder work accurately", () => {
+  const qs = [
+    { id: "Q1", revision: 1, question_type: "mcq", stem: "문항 1", answer: { correct_choice_id: "B" }, explanation: { core: "해설 1", memory_tip: "팁 1" } },
+    { id: "Q2", revision: 1, question_type: "mcq", stem: "문항 2", answer: { correct_choice_id: "C" }, explanation: { core: "해설 2", pitfalls: "함정 2" } },
+    { id: "Q3", revision: 1, question_type: "mcq", stem: "문항 3", answer: { correct_choice_id: "A" }, explanation: { core: "해설 3" } },
+  ];
+  const graded = gradeMockExamBulk(qs, { 0: "B", 1: "D" });
+  assert.equal(graded.total, 3);
+  assert.equal(graded.correctCount, 1);
+  assert.equal(graded.wrongCount, 2);
+  assert.equal(graded.unansweredCount, 1);
+  assert.equal(graded.results[0].result, "correct");
+  assert.equal(graded.results[1].result, "wrong");
+  assert.equal(graded.results[2].unanswered, true);
+
+  const printHtml = buildSummaryPrintHtml({
+    certName: "한국사 심화 <테스트>",
+    createdAt: "2026-12-28T20:00:00+09:00",
+    pinnedConcepts: [{ title: "선사 시대", partLabel: "Part 01", shortSummary: "뗀석기", pitfalls: "움집 주의", memoryTip: "구석기=막집" }],
+    pinnedQuestions: [qs[0]],
+    wrongQuestions: [qs[1]],
+  });
+  assert.match(printHtml, /한국사 심화 &lt;테스트&gt; — 암기 요약본/);
+  assert.match(printHtml, /선사 시대/);
+  assert.match(printHtml, /정답 핵심 근거:/);
+  assert.match(printHtml, /함정 2/);
+  assert.match(printHtml, /구석기=막집/);
 });

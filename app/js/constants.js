@@ -1,7 +1,42 @@
-export const APP_VERSION = "1.3.2";
+export const APP_VERSION = "1.4.1";
 export const DB_NAME = "studynote_db_v1";
 export const DB_VERSION = 2;
 export const BACKUP_FORMAT_VERSION = "1.0.0";
+
+export const DEFAULT_ACCENT_COLOR = "#3B6352";
+
+export const STUDY_TYPE_LABELS = {
+  timeline_flow: "연표 · 흐름 · 비교표",
+  ox_compare: "규정 · 혼동 O/X 대비",
+  formula_spec: "원리 · 공식 · 수치 암기",
+};
+
+export const CERT_DEFAULTS = {
+  "kh-advanced": {
+    cert_id: "kh-advanced",
+    name: "한국사능력검정시험 심화",
+    short_name: "한국사 심화",
+    icon: "landmark",
+    accent_color: "#3B6352",
+    study_type: "timeline_flow",
+  },
+  "kbs-korean": {
+    cert_id: "kbs-korean",
+    name: "KBS한국어능력시험",
+    short_name: "KBS한국어",
+    icon: "book-open",
+    accent_color: "#4A6274",
+    study_type: "ox_compare",
+  },
+  "gas-practical": {
+    cert_id: "gas-practical",
+    name: "가스기사 실기",
+    short_name: "가스기사 실기",
+    icon: "gauge",
+    accent_color: "#8C5532",
+    study_type: "formula_spec",
+  },
+};
 
 export const PACK_TYPE_LABELS = {
   full: "전체 통합본 팩",
@@ -70,6 +105,7 @@ export const EXAM_PAST_CONFIG = {
       { unit_id: "kh_modern_open", title: "개항기 (근대 태동기)", order: 6 },
       { unit_id: "kh_colonial", title: "일제 강점기", order: 7 },
       { unit_id: "kh_contemporary", title: "현대 사회", order: 8 },
+      { unit_id: "kh_special", title: "주제 특강 5종", order: 9 },
     ],
   },
   "kbs-korean": {

@@ -1,28 +1,52 @@
 import { APP_VERSION, addDaysKst, getKstDateString, getKstIsoNow } from "./constants.js";
-import { checkQuestionEligibility } from "./guard.js";
+import { checkQuestionEligibility, isRevisionReported } from "./guard.js";
 
 /**
  * Filters questions using the full 9-gate Hard Guard (including targetStandardsByExam).
+ * Personal local Standard Multi-Cert ZIP packs (`pack_format === "standard_cert_zip"`) still enforce
+ * tombstone and local-report blocking while allowing personal raw/questions packs without StudyNote-only approval locks.
  */
 export function partitionQuestionsByGuard(snapshot, examId = null, unitId = null, todayKstOverride = null) {
   const todayKst = todayKstOverride || getKstDateString();
   const eligible = [];
   const blocked = [];
+  const packMap =
+    snapshot.packMap || new Map((snapshot.packs || []).map((p) => [p.pack_id, p]));
 
   for (const q of snapshot.questions) {
     if (examId && q.exam_id !== examId) continue;
     if (unitId && q.unit_id !== unitId) continue;
 
     const progress = snapshot.progressMap.get(q.id) || null;
-    const guard = checkQuestionEligibility(q, {
-      tombstoneKeys: snapshot.tombstoneKeys,
-      progress,
-      passageMap: snapshot.passageMap,
-      mediaKeys: snapshot.mediaKeys,
-      todayKst,
-      tombstoneMeta: snapshot.tombstoneMeta,
-      targetStandardsByExam: snapshot.targetStandardsByExam,
-    });
+    const pack = packMap.get(q._pack_id);
+    const isPersonalCertZip =
+      pack?.pack_format === "standard_cert_zip" || q._pack_format === "standard_cert_zip";
+
+    let guard;
+    if (isPersonalCertZip) {
+      const tombKey = `${q.id}::${q.revision || 1}`;
+      if (snapshot.tombstoneKeys?.has(tombKey)) {
+        guard = { eligible: false, code: "TOMBSTONED", reason: "사용 중지(회수)된 문항 판입니다." };
+      } else if (isRevisionReported(progress, q.revision || 1)) {
+        guard = {
+          eligible: false,
+          code: "LOCAL_REPORTED",
+          reason: `이 판(rev.${q.revision || 1})은 오류 신고되어 현재 기기에서 숨김 처리되었습니다.`,
+        };
+      } else {
+        guard = { eligible: true, code: "OK", reason: "개인 ZIP 출제 가능" };
+      }
+    } else {
+      guard = checkQuestionEligibility(q, {
+        tombstoneKeys: snapshot.tombstoneKeys,
+        progress,
+        passageMap: snapshot.passageMap,
+        mediaKeys: snapshot.mediaKeys,
+        todayKst,
+        tombstoneMeta: snapshot.tombstoneMeta,
+        targetStandardsByExam: snapshot.targetStandardsByExam,
+      });
+    }
 
     if (guard.eligible) {
       eligible.push(q);

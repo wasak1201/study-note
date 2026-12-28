@@ -1,6 +1,7 @@
 import { EXAM_SHORT_LABELS, escapeHtml, getKstDateString } from "./constants.js";
 import { partitionQuestionsByGuard } from "./engine.js";
 import { renderMathBlockHtml } from "./math_renderer.js";
+import { inferStudyType } from "./pack_parser.js";
 
 /**
  * Normalizes a concept_id into a readable Korean title when no explicit title is present.
@@ -349,16 +350,21 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
   }
 
   // Also accept verified concepts loaded from standalone textbook/full packs (concepts store)
+  // and personal Standard Multi-Cert ZIP concepts (unless tombstoned)
   const storedMap = snapshot.storedConceptMap || new Map();
+  const packMap = snapshot.packMap || new Map((snapshot.packs || []).map((p) => [p.pack_id, p]));
   const conceptIdsAll = new Set([...grouped.keys()]);
   for (const [cid, sc] of storedMap.entries()) {
-    if (
-      sc &&
+    if (!sc) continue;
+    if (snapshot.tombstoneKeys?.has(`${cid}::${sc.revision || 1}`)) continue;
+    const scPack = packMap.get(sc._pack_id);
+    const isPersonalCertZip =
+      scPack?.pack_format === "standard_cert_zip" || sc._pack_format === "standard_cert_zip";
+    const isVerifiedStored =
       sc.status === "verified" &&
       sc.verification?.human_checked === true &&
-      sc.verification?.approved_at &&
-      !snapshot.tombstoneKeys?.has(`${cid}::${sc.revision || 1}`)
-    ) {
+      sc.verification?.approved_at;
+    if (isPersonalCertZip || isVerifiedStored) {
       conceptIdsAll.add(cid);
     }
   }
@@ -371,17 +377,22 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
     if (!primary && !sc) continue;
 
     const examId = sc?.exam_id || primary.exam_id;
+    const packObj = packMap.get(sc?._pack_id || primary?._pack_id || "");
+    const studyType = inferStudyType(examId, packObj?.study_type);
     const unitId = sc?.unit_id || primary.unit_id;
     const unitMeta = snapshot.unitMap?.get(unitId);
     const unitTitle = sc?.unit_title || unitMeta?.title || unitId;
     const unitOrder = sc?.unit_order ?? unitMeta?.order ?? 99;
-    const partLabel = sc?.part_label || unitTitle;
+    const partLabel = sc?.part_label || unitMeta?.title || unitTitle;
+    const chapterId = sc?.chapter_id || sc?.chapter_code || unitTitle || conceptId;
+    const chapterTitle = sc?.chapter_title || sc?.unit_title || unitTitle;
+    const chapterOrder = sc?.chapter_order ?? unitOrder;
     const priority = sc?.priority || primary?.priority || "core";
 
     const title = sc?.title || deriveConceptTitle(conceptId, qs);
-    const shortSummary = sc?.core_flow || sc?.summary || primary?.explanation?.core || "";
+    const shortSummary = sc?.core_flow || sc?.summary || sc?.short_summary || primary?.explanation?.core || "";
     const details = [
-      ...(sc?.body ? [sc.body] : []),
+      ...(sc?.body ? [sc.body] : sc?.detail ? [sc.detail] : []),
       ...qs.map((q) => q.explanation?.detail).filter(Boolean),
     ];
     const pitfalls = [
@@ -414,24 +425,31 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
     const practiceQuestionIds = qs.filter((q) => q.source_type !== "official_past").map((q) => q.id);
 
     let visual = { kind: "summary" };
-    if (examId === "kh-advanced") {
+    if (studyType === "timeline_flow") {
       visual = {
         kind: "history",
         timeline: sc?.timeline || (qs.length > 0 ? extractHistoryTimeline(qs) : []),
         flow: sc?.flow || (primary ? extractHistoryFlow(primary) : null),
         comparisonTable,
       };
-    } else if (examId === "kbs-korean") {
+    } else if (studyType === "ox_compare") {
       visual = {
         kind: "korean",
-        pairs: sc?.korean_pairs || (qs.length > 0 ? extractKoreanPairs(qs) : []),
+        pairs: sc?.korean_pairs || sc?.ox_pairs || (qs.length > 0 ? extractKoreanPairs(qs) : []),
         comparisonTable,
       };
-    } else if (examId === "gas-practical") {
-      const gasSpec = qs.length > 0 ? buildGasDiagramSpec(qs) : { symbolRows: [], diagramSvg: null, diagramAlt: "", mathBlocks: sc?.math_blocks || [], stepsLatex: [] };
+    } else if (studyType === "formula_spec") {
+      const gasSpec =
+        qs.length > 0
+          ? buildGasDiagramSpec(qs)
+          : { symbolRows: [], diagramSvg: null, diagramAlt: "", mathBlocks: sc?.math_blocks || [], stepsLatex: [] };
+      const specBlanks = Array.isArray(sc?.spec_blanks)
+        ? sc.spec_blanks
+        : buildSpecBlanksFromConcept(sc, gasSpec);
       visual = {
         kind: "gas",
         ...gasSpec,
+        specBlanks,
         comparisonTable,
       };
     }
@@ -440,7 +458,10 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
       visual.kind === "history" && (visual.timeline.length > 0 || Boolean(visual.flow));
     const hasFormulaOrUnit =
       visual.kind === "gas" &&
-      (visual.symbolRows.length > 0 || visual.mathBlocks.length > 0 || visual.stepsLatex.length > 0);
+      (visual.symbolRows.length > 0 ||
+        visual.mathBlocks.length > 0 ||
+        visual.stepsLatex.length > 0 ||
+        (visual.specBlanks && visual.specBlanks.length > 0));
     const hasTable = Boolean(comparisonTable && Array.isArray(comparisonTable.rows) && comparisonTable.rows.length > 0);
     const hasKoreanDiff =
       visual.kind === "korean" &&
@@ -453,11 +474,15 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
     concepts.push({
       conceptId,
       examId,
+      studyType,
       unitId,
       unitTitle,
       unitOrder,
       partLabel,
-      chapterTitle: sc?.unit_title || unitTitle,
+      chapterId,
+      chapterCode: sc?.chapter_code || "",
+      chapterTitle,
+      chapterOrder,
       priority,
       title,
       shortSummary,
@@ -796,12 +821,67 @@ export function renderResponsiveTableHtml(table) {
   `;
 }
 
+function buildSpecBlanksFromConcept(sc, gasSpec) {
+  const blanks = [];
+  if (gasSpec?.symbolRows?.length > 0) {
+    for (const row of gasSpec.symbolRows) {
+      blanks.push({
+        label: `${row.symbol} 단위 · 기준`,
+        answer: `${row.unit} (${row.sample})`,
+      });
+    }
+  }
+  const tbl = sc?.comparison_table;
+  if (tbl && Array.isArray(tbl.rows)) {
+    for (const row of tbl.rows.slice(0, 6)) {
+      if (row.length >= 2 && /\d/.test(row.slice(1).join(" "))) {
+        blanks.push({
+          label: String(row[0] || "기준 항목"),
+          answer: row.slice(1).join(" · "),
+        });
+      }
+    }
+  }
+  return blanks.slice(0, 8);
+}
+
+/**
+ * Renders interactive tap-to-reveal numeric/spec blank cloze cards for `formula_spec` certifications.
+ */
+export function renderFormulaClozeHtml(specBlanks = [], revealedSet = new Set()) {
+  if (!Array.isArray(specBlanks) || specBlanks.length === 0) return "";
+  return `
+    <div class="visual-panel">
+      <div class="visual-panel-title-row">
+        <div class="visual-panel-title" style="margin-bottom:0;">수치 · 기준 빈칸 가리기 (탭하여 확인)</div>
+        <button class="btn btn-secondary btn-xs" type="button" data-cloze-toggle-all="1">
+          ${revealedSet.size >= specBlanks.length ? "전체 가리기" : "전체 확인"}
+        </button>
+      </div>
+      <div class="cloze-grid">
+        ${specBlanks
+          .map((item, idx) => {
+            const isOpen = revealedSet.has(idx);
+            return `
+              <button class="cloze-card ${isOpen ? "revealed" : ""}" type="button" data-cloze-idx="${idx}" aria-expanded="${isOpen ? "true" : "false"}">
+                <span class="cloze-label">${escapeHtml(item.label || `항목 ${idx + 1}`)}</span>
+                <span class="cloze-value">${isOpen ? escapeHtml(item.answer || "") : "탭하여 수치 확인"}</span>
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
 /**
  * Renders the primary visual memorization block shown immediately at the top of each Concept Card.
  */
-export function renderConceptVisualHtml(concept) {
+export function renderConceptVisualHtml(concept, options = {}) {
   const v = concept.visual;
   if (!v) return "";
+  const revealedCloze = options.revealedCloze || new Set();
 
   if (v.kind === "history") {
     const timelineHtml =
@@ -952,7 +1032,12 @@ export function renderConceptVisualHtml(concept) {
         `
         : "";
 
-    return `${diagramHtml}${symbolTableHtml}${mathHtml}`;
+    const clozeHtml = renderFormulaClozeHtml(v.specBlanks || [], revealedCloze);
+    const tableHtml = v.comparisonTable
+      ? `<div class="visual-panel"><div class="visual-panel-title">기준 · 제원 비교표</div>${renderResponsiveTableHtml(v.comparisonTable)}</div>`
+      : "";
+
+    return `${diagramHtml}${mathHtml}${clozeHtml}${symbolTableHtml}${tableHtml}`;
   }
 
   return "";
