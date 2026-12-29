@@ -410,25 +410,41 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
     const partKey = canonPart.partKey;
     const partLabel = canonPart.title;
     const partOrder = canonPart.order;
-    const chapterId = sc?.chapter_id || sc?.chapter_code || unitTitle || conceptId;
-    const chapterTitle = sc?.chapter_title || sc?.unit_title || unitTitle;
-    const chapterOrder = sc?.chapter_order ?? unitOrder;
+    const rawChapterNum =
+      Number.isInteger(sc?.chapter) && sc.chapter > 0
+        ? sc.chapter
+        : typeof sc?.chapter === "string" && /^\d+$/.test(sc.chapter.trim()) && Number(sc.chapter.trim()) > 0
+        ? Number(sc.chapter.trim())
+        : null;
+    const derivedChapterCode = rawChapterNum !== null ? `ch${String(rawChapterNum).padStart(2, "0")}` : "";
+    const chapterId =
+      sc?.chapter_id || sc?.chapter_code || derivedChapterCode || sc?.unit_title || unitTitle || conceptId;
+    const chapterTitle =
+      sc?.chapter_title ||
+      sc?.unit_title ||
+      (rawChapterNum !== null ? `${rawChapterNum}. ${sc?.title || unitTitle}` : unitTitle);
+    const chapterOrder = sc?.chapter_order ?? (rawChapterNum !== null ? rawChapterNum : unitOrder);
     const priority = sc?.priority || primary?.priority || "core";
 
     const title = sc?.title || deriveConceptTitle(conceptId, qs);
     const shortSummary = sc?.core_flow || sc?.summary || sc?.short_summary || primary?.explanation?.core || "";
-    const details = [
-      ...(sc?.body ? [sc.body] : sc?.detail ? [sc.detail] : []),
-      ...qs.map((q) => q.explanation?.detail).filter(Boolean),
-    ];
-    const pitfalls = [
-      ...(sc?.pitfalls ? [sc.pitfalls] : []),
-      ...qs.map((q) => q.explanation?.pitfalls).filter(Boolean),
-    ];
-    const memoryTips = [
-      ...(sc?.memory_tip ? [sc.memory_tip] : []),
-      ...qs.map((q) => q.explanation?.memory_tip).filter(Boolean),
-    ];
+    const dedupeTextList = (arr) => {
+      const seen = new Set();
+      const out = [];
+      for (const item of arr) {
+        const t = String(item || "").trim();
+        if (!t || seen.has(t)) continue;
+        seen.add(t);
+        out.push(t);
+      }
+      return out;
+    };
+    const scBodyText = String(sc?.body || sc?.detail || "").trim();
+    const details = scBodyText ? [scBodyText] : dedupeTextList(qs.map((q) => q.explanation?.detail));
+    const scPitfallsText = String(sc?.pitfalls || "").trim();
+    const pitfalls = scPitfallsText ? [scPitfallsText] : dedupeTextList(qs.map((q) => q.explanation?.pitfalls));
+    const scMemoryTipText = String(sc?.memory_tip || "").trim();
+    const memoryTips = scMemoryTipText ? [scMemoryTipText] : dedupeTextList(qs.map((q) => q.explanation?.memory_tip));
     const comparisonTable =
       sc?.comparison_table ||
       qs.find((q) => q.explanation?.comparison_table)?.explanation?.comparison_table ||
@@ -508,7 +524,7 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
       partLabel,
       partOrder,
       chapterId,
-      chapterCode: sc?.chapter_code || "",
+      chapterCode: sc?.chapter_code || derivedChapterCode || "",
       chapterTitle,
       chapterOrder,
       priority,
@@ -746,7 +762,7 @@ function normalizeMultilineBold(text) {
 
 function formatTheoryInlineHtml(str) {
   let safe = escapeHtml(str);
-  safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong class="theory-key">$1</strong>');
+  safe = safe.replace(/\*\*([^*\n]+)\*\*/g, (_, inner) => `<strong class="theory-key">${inner.trim()}</strong>`);
   safe = safe.replace(/`([^`\n]+)`/g, "$1");
   return safe;
 }

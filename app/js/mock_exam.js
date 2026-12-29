@@ -1365,3 +1365,24 @@ export function createSummaryPrintController({
     getGeneration: () => generation,
   };
 }
+
+/**
+ * Builds a normalized SPA browser history entry pushed strictly on real user gestures (v1.6.0).
+ * Never requires calling `history.pushState()` inside `popstate`, preventing Android Chrome's
+ * History Manipulation Intervention from terminating the PWA on Back navigation.
+ */
+export function buildSpaHistoryEntry(view = {}, depth = 0) {
+  return {
+    studynoteNav: true,
+    depth: Number.isInteger(depth) && depth >= 0 ? depth : 0,
+    tab: view.tab || "home",
+    quizSubView: view.quizSubView || "hub",
+    conceptLevel: view.conceptLevel || "parts",
+    partKey: view.partKey ?? null,
+    chapterKey: view.chapterKey ?? null,
+    conceptId: view.conceptId ?? null,
+    modalId: view.modalId ?? null,
+    enteredViaChapters: Boolean(view.enteredViaChapters),
+    returnContext: view.returnContext ? { ...view.returnContext } : null,
+  };
+}

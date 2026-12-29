@@ -2027,8 +2027,10 @@ body[data-theme="dark"] .memory-tip-box.highlighted {
   font-weight: 800;
   color: var(--text);
   background: var(--primary-tint);
-  padding: 1px 4px;
-  border-radius: 4px;
+  padding: 0 2px;
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 .theory-num-item {
   display: flex;
@@ -2097,9 +2099,9 @@ body[data-theme="dark"] .memory-tip-box.highlighted {
     border: 1px solid #D9D2C5;
     border-radius: 6px;
     padding: 9px 11px;
-    margin-bottom: 9px;
-    break-inside: avoid;
-    page-break-inside: avoid;
+    margin-bottom: 10px;
+    break-inside: auto;
+    page-break-inside: auto;
   }
   .ps-item-head {
     display: flex;
@@ -2109,6 +2111,8 @@ body[data-theme="dark"] .memory-tip-box.highlighted {
     margin-bottom: 5px;
     font-size: 9.5pt;
     font-weight: 700;
+    break-after: avoid;
+    page-break-after: avoid;
   }
   .ps-badge {
     display: inline-block;
@@ -2120,7 +2124,7 @@ body[data-theme="dark"] .memory-tip-box.highlighted {
   .ps-badge.concept { background: #EBF6F0; color: #2E7D5B; }
   .ps-badge.unknown { background: #FBF0EE; color: #B54D3C; }
   .ps-badge.unsure { background: #F9F2EA; color: #8C5532; }
-  .ps-stem { font-weight: 700; margin: 0 0 5px; line-height: 1.45; }
+  .ps-stem { font-weight: 700; margin: 0 0 5px; line-height: 1.45; break-after: avoid; page-break-after: avoid; }
   .ps-exp { margin: 0 0 4px; font-size: 9.5pt; line-height: 1.5; }
   .ps-pitfall {
     margin: 5px 0 0;
@@ -2128,6 +2132,8 @@ body[data-theme="dark"] .memory-tip-box.highlighted {
     background: #F9F2EA;
     border-left: 3px solid #8C5532;
     font-size: 9pt;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .ps-tip {
     margin: 5px 0 0;
@@ -2135,6 +2141,8 @@ body[data-theme="dark"] .memory-tip-box.highlighted {
     background: #F3EFE7;
     border-left: 3px solid #3B6352;
     font-size: 9pt;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }
 
@@ -3384,12 +3392,22 @@ textarea,
 .pack-status-badge.active { background: var(--correct-bg); color: var(--correct); }
 .pack-status-badge.inactive { background: var(--surface-tint); color: var(--text-muted); }
 
-/* Enhanced Print Sheet for Rich Offline Memorization PDF (REQ §17) */
+/* Enhanced Print Sheet for Rich Offline Memorization PDF (REQ §17, v1.6.0) */
 @media print {
   .ps-prose { margin: 4px 0 6px; font-size: 9.2pt; line-height: 1.5; }
-  .ps-prose h4 { font-size: 9.6pt; margin: 6px 0 3px; color: #22201C; }
-  .ps-prose p { margin: 0 0 4px; }
+  .ps-prose h4 { font-size: 9.6pt; margin: 6px 0 3px; color: #22201C; break-after: avoid; page-break-after: avoid; }
+  .ps-prose p { margin: 0 0 4px; orphans: 3; widows: 3; }
   .ps-prose ul { margin: 2px 0 5px; padding-left: 16px; }
+  .ps-prose li { break-inside: avoid; page-break-inside: avoid; }
+  .print-sheet .theory-key,
+  .ps-prose .theory-key {
+    background: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+    font-weight: 700;
+    color: #1A1916;
+  }
   .ps-media-grid {
     display: flex;
     flex-wrap: wrap;
@@ -3425,12 +3443,18 @@ textarea,
     padding-left: 16px;
     font-size: 8.8pt;
     line-height: 1.45;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .ps-table {
     width: 100%;
     border-collapse: collapse;
     margin: 6px 0;
     font-size: 8.5pt;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .ps-table tr {
     break-inside: avoid;
     page-break-inside: avoid;
   }
@@ -3447,6 +3471,8 @@ textarea,
     margin: 4px 0 6px;
     font-size: 8.8pt;
     white-space: pre-wrap;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .ps-choice-notes {
     margin: 4px 0 6px;

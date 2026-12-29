@@ -645,6 +645,13 @@ export function gradeMockExamBulk(questions, mockAnswers = {}) {
  * Never includes Wrong Note or Bookmark lists automatically (REQ §16, §17).
  * Supports embedded photos/SVGs, timelines, comparison tables, pitfalls, and memory tips.
  */
+export function formatPrintTimestamp(raw) {
+  const s = String(raw || "").trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})/.exec(s);
+  if (m) return `${m[1]}.${m[2]}.${m[3]} ${m[4]}:${m[5]}`;
+  return s;
+}
+
 export function buildSummaryPrintHtml({
   certName,
   createdAt,
@@ -652,6 +659,7 @@ export function buildSummaryPrintHtml({
   pinnedQuestions = [],
   maskedQuestionIds = new Set(),
 }) {
+  const formattedCreatedAt = formatPrintTimestamp(createdAt);
   const maskSet = maskedQuestionIds instanceof Set ? maskedQuestionIds : new Set(maskedQuestionIds || []);
   const visibleQuestions = pinnedQuestions.filter((q) => q && !maskSet.has(q.id));
   const hiddenCount = pinnedQuestions.length - visibleQuestions.length;
@@ -685,11 +693,14 @@ export function buildSummaryPrintHtml({
       ? `
         <h2 class="ps-section-title">1. 직접 담은 핵심 개념 (${pinnedConcepts.length}건)</h2>
         ${pinnedConcepts
-          .map(
-            (c, idx) => `
+          .map((c, idx) => {
+            const rawTitle = String(c.title || "").trim();
+            const hasLeadingNum = /^\d+(?:-\d+)?\.\s/.test(rawTitle);
+            const displayTitle = hasLeadingNum ? rawTitle : `${idx + 1}. ${rawTitle}`;
+            return `
               <section class="ps-item">
                 <div class="ps-item-head">
-                  <span>${idx + 1}. ${escapeHtml(c.title)}</span>
+                  <span>${escapeHtml(displayTitle)}</span>
                   <span class="ps-badge concept">${escapeHtml(c.partLabel || c.unitTitle || "개념")}</span>
                 </div>
                 ${c.shortSummary ? `<p class="ps-exp"><strong>핵심 흐름:</strong> ${escapeHtml(c.shortSummary)}</p>` : ""}
@@ -700,8 +711,8 @@ export function buildSummaryPrintHtml({
                 ${c.pitfalls ? `<div class="ps-pitfall"><strong>함정 · 주의:</strong> ${escapeHtml(c.pitfalls)}</div>` : ""}
                 ${c.memoryTip ? `<div class="ps-tip"><strong>암기 팁:</strong> ${escapeHtml(c.memoryTip)}</div>` : ""}
               </section>
-            `
-          )
+            `;
+          })
           .join("")}
       `
       : "";
@@ -744,7 +755,7 @@ export function buildSummaryPrintHtml({
   return `
     <header class="ps-header">
       <h1 class="ps-title">${escapeHtml(certName)} — 개인 암기 요약본</h1>
-      <p class="ps-sub">생성 시각: ${escapeHtml(createdAt)} · 직접 담은 자료 총 ${totalCount}건 (개념 ${pinnedConcepts.length} · 문제 ${visibleQuestions.length})${
+      <p class="ps-sub">생성 시각: ${escapeHtml(formattedCreatedAt)} · 직접 담은 자료 총 ${totalCount}건 (개념 ${pinnedConcepts.length} · 문제 ${visibleQuestions.length})${
         hiddenCount > 0 ? ` · 진행 중 모의고사 문항 ${hiddenCount}건 자동 제외` : ""
       }</p>
     </header>

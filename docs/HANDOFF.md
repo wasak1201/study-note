@@ -1,11 +1,11 @@
 # 합격노트(StudyNote) 순차 인계 상태 (HANDOFF)
 
 ```yaml
-current_step: PWA v1.5.1 Section 177 - Official Release Deployed & Verified
+current_step: PWA v1.6.0 Section 178 - Real-Usage Feedback Fixes & Release
 next_agent: user
 status: RELEASED
 codex_review_session: orca_session_id:e5f7db4b-f4d7-4383-9a7f-48bbfb6eae41
-updated_at: 2026-12-29T12:05:00+09:00
+updated_at: 2026-12-29T13:33:00+09:00
 allowed_files:
   - docs/HANDOFF.md
   - docs/PAST_EXAM_DESIGN_REPORT.md
@@ -4256,3 +4256,38 @@ ch41~45 기본서 6개념의 본문·요약·흐름·연표·비교표·함정·
   - 정식 릴리스 커밋: `1e1e323febe85dcf8284ec18a99bb482c50fb337` (`origin/main`, 일반 fast-forward Push, 비공개 콘텐츠/사진/블라인드 결과/임시 파일 미포함 확인)
   - GitHub Actions `Deploy StudyNote app/ to GitHub Pages` (Run `#52437871050`): **`completed / success`** (`2026-12-29T03:03:27Z`)
   - 실제 배포 URL: `https://wasak1201.github.io/study-note/` — HTTP 200, `APP_VERSION = "1.5.1"`, `CACHE_VERSION = "v1.5.1-20261229"`, 실 Chrome 접속 시 콘솔 에러 0건·빈 앱 셸 정상 렌더링·`studynote-shell:/study-note/:v1.5.1-20261229` SW 활성화 확인 완료.
+
+---
+
+## 178. 합격노트(StudyNote) v1.6.0 실사용·PDF 피드백 4건 수정 · 통합팩 v1.2.0 재빌드 · 정식 배포 (`Antigravity / Gemini`)
+
+- **완료 시각:** `2026-12-29T13:33:00+09:00`
+- **버전 갱신:**
+  - **PWA 앱 버전:** `v1.6.0` (`APP_VERSION = "1.6.0"`)
+  - **Service Worker 캐시 버전:** `v1.6.0-20261229` (구 `v1.5.1-20261229` 및 이전 캐시 자동 교체)
+  - **정식 통합팩 버전:** `v1.2.0` (`dist/packs/kh-advanced-final-1.2.0.studynote.zip`, `dist/packs/kh_advanced_final_v1.2.0.zip`, 경량 평가용 `dist/review/kh-advanced-final-1.2.0-lite-nophoto.studynote.zip`)
+- **의도된 설계 보존:** 모의고사 타이머 미노출, 글자 크기, 빈 상태 탭 활성, 오답/북마크 위치, 9-Gate, 다중 탭 무결성, 블라인드 결과 45파일 원형 모두 유지.
+
+### 1) 반영 내역 (4건)
+1. **안드로이드 뒤로가기 시 앱 종료 버그 수정 (`app/js/mock_exam.js`, `app/js/app.js`):**
+   - `popstate` 내부에서 사용자 제스처 없이 `history.pushState()`를 재호출하던 `syncHistoryGuard()` 제거.
+   - 실제 사용자 클릭/탭 시점(탭 이동, 파트 선택, 챕터 선택, 개념 상세, 오답/북마크, 모달 열기)마다 `buildSpaHistoryEntry()`로 정규화된 뷰 상태를 `history.pushState()`에 쌓는 정상 SPA 히스토리 스택 구현(`initSpaHistoryRoot`, `pushSpaHistory`, `replaceSpaHistory`, `rewindSpaHistoryToRoot`, `applySpaHistoryState`).
+   - UI `←` 뒤로가기 버튼 및 모달 닫기(`✕`/배경)와 `history.back()` 동기화. 홈 루트(`depth === 0`)에서만 앱 종료 허용.
+2. **Part 06(개항기·대한제국) 6개 챕터 분리 및 메타 통일 (`app/js/concepts.js`, `tools/build_pack.py`, `textbooks/kh/ch28.json`~`ch33.json`):**
+   - `concepts.js`에서 `sc?.chapter` 숫자를 `chapterId`/`chapterCode`/`chapterOrder`/`chapterTitle` 폴백으로 인식해 기존 `v1.0.0`/`v1.1.0` 설치 팩에서도 즉시 **9개 파트 · 45챕터**로 분리.
+   - Part 06 원천 `ch28.json`~`ch33.json` 12개 개념과 `tools/build_pack.py` 모두 `unit_title`·`chapter_title`·`chapter_code`·`chapter_order`를 일관되게 채워 `v1.2.0` 팩 재빌드 완료.
+3. **암기요약 A4 PDF 레이아웃·내용 중복·표기 수정 (`app/styles/main.css`, `app/js/concepts.js`, `app/js/pack_parser.js`):**
+   - `@media print`에서 `.ps-item`의 `break-inside: avoid`를 `auto`로 해제해 1페이지 대형 공백 제거; 제목(`.ps-item-head`, `.ps-prose h4`)은 `break-after: avoid`, 개별 블록(`.ps-media-fig`, `.ps-table`, `.ps-timeline`, `.ps-pitfall`, `.ps-tip`, `.ps-stimulus`)만 `break-inside: avoid` 적용.
+   - `concepts.js`에서 기본서 `sc.body`/`sc.pitfalls`/`sc.memory_tip` 존재 시 연계 문항 해설을 중복 병합하지 않고 비어 있을 때만 폴백.
+   - `formatPrintTimestamp()`로 `YYYY.MM.DD HH:mm` 포맷 적용, `22-1.` 등 이미 번호가 있는 제목의 이중 번호(`1. 22-1.`) 제거, `@media print` `.theory-key` 패딩 `0` 및 볼드 내부 공백 정리로 조사 앞 유령 공백(`비변사 는`) 제거.
+4. **설정 화면 개발자 표기 순화 (`app/js/app.js`):**
+   - `PC 중지목록 대조` / `tombstones.json · 누적 N건 (세대 M)` → `문항 정정·제외 목록 반영` / `문항 정정·제외 목록 · 적용 N건`으로 순화(내부 동작·데이터 구조 동일 유지).
+
+### 2) 검증 결과
+- `node tests/test_app_logic.mjs`: **31/31 PASS** (신규 Test #31 포함)
+- `python -m unittest discover -s tests`: **18/18 PASS**
+- 실제 Chrome v1.6.0 E2E (`verify_v160_chrome.mjs`): **전 항목 PASS** (SW `v1.6.0-20261229` 캐시 교체, 구 `v1.1.0` 및 신규 `v1.2.0` 팩 모두 9파트·45챕터, `Home→개념→Part 06→ch28` 연속 `history.back()` 3회 복귀 및 `popstate` 중 `pushState` 0회·UI 버튼 동기화, `@media print` computed style 및 중복 0건·표기 확인, 설정 화면 순화 확인, 콘솔 에러 0건)
+- 정식 팩 v1.2.0 산출물(로컬 `dist/`):
+  - `dist/packs/kh-advanced-final-1.2.0.studynote.zip` (`11.25 MB`, SHA-256 `b80a963d2718c70343724d9bfe1c5bf61d84aa4f48cacc3b5f598fbe00e23018`)
+  - `dist/packs/kh_advanced_final_v1.2.0.zip` (`11.41 MB`, SHA-256 `b5302eb4512c7e915b193324f42255e2ab71baaf43ba090f3c709bf844d50422`)
+  - `dist/review/kh-advanced-final-1.2.0-lite-nophoto.studynote.zip` (`0.68 MB`, SHA-256 `80bdd9b9432c34fda8e56cf16f3fd1b96546f34fa670f158303dab978db13696`)

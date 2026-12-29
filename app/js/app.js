@@ -62,6 +62,7 @@ import {
 } from "./engine.js";
 import {
   buildRealisticMockExam,
+  buildSpaHistoryEntry,
   createCrossTabSyncTracker,
   createQuizSyncController,
   createSummaryPrintController,
@@ -222,7 +223,8 @@ const state = {
     dragOriginY: 0,
     isDragging: false,
   },
-  historyGuardActive: false,
+  historyDepth: 0,
+  historyEntry: null,
   suppressNextPop: false,
 };
 
@@ -323,34 +325,14 @@ function clearSummaryPrintSheet(reason = "manual") {
 }
 
 // ---------------------------------------------------------------------------
-// Android Back Button & Gesture Navigation Manager (REQ §1)
+// True User-Gesture SPA History Stack Manager (Android Back / PWA Safe; v1.6.0)
+// NEVER calls history.pushState() inside popstate (immune to Chrome History Intervention)
 // ---------------------------------------------------------------------------
 
 function isAtAppRoot() {
   const anyModalOpen = MODAL_IDS.some((id) => !document.getElementById(id)?.classList.contains("hidden"));
   if (anyModalOpen) return false;
   return state.tab === "home";
-}
-
-function syncHistoryGuard() {
-  if (typeof window === "undefined" || !window.history || !window.history.pushState) return;
-  if (!isAtAppRoot() && !state.historyGuardActive) {
-    window.history.pushState({ studynoteGuard: true, ts: Date.now() }, "");
-    state.historyGuardActive = true;
-  } else if (isAtAppRoot() && state.historyGuardActive) {
-    // Release synthetic guard entry immediately when returning to root Home via UI buttons (Codex §150 #8)
-    state.suppressNextPop = true;
-    state.historyGuardActive = false;
-    window.history.back();
-  }
-}
-
-function pushSubHistory() {
-  if (typeof window === "undefined" || !window.history || !window.history.pushState) return;
-  if (!state.historyGuardActive) {
-    window.history.pushState({ studynoteGuard: true, ts: Date.now() }, "");
-    state.historyGuardActive = true;
-  }
 }
 
 function getTopOpenModalId() {
@@ -361,14 +343,123 @@ function getTopOpenModalId() {
   return null;
 }
 
+function captureCurrentHistoryEntry(depth, overrides = {}) {
+  return buildSpaHistoryEntry(
+    {
+      tab: state.tab,
+      quizSubView: state.quizSubView,
+      conceptLevel: state.conceptNav.level,
+      partKey: state.conceptNav.partKey,
+      chapterKey: state.conceptNav.chapterKey,
+      conceptId: state.conceptNav.focusConceptId,
+      modalId: getTopOpenModalId(),
+      enteredViaChapters: Boolean(overrides.enteredViaChapters),
+      returnContext: state.conceptReturnContext,
+      ...overrides,
+    },
+    depth
+  );
+}
+
+function initSpaHistoryRoot() {
+  const rootEntry = captureCurrentHistoryEntry(0, {
+    tab: "home",
+    quizSubView: "hub",
+    conceptLevel: "parts",
+    partKey: null,
+    chapterKey: null,
+    conceptId: null,
+    modalId: null,
+    enteredViaChapters: false,
+    returnContext: null,
+  });
+  state.historyDepth = 0;
+  state.historyEntry = rootEntry;
+  if (typeof window !== "undefined" && window.history?.replaceState) {
+    window.history.replaceState(rootEntry, "");
+  }
+}
+
+function pushSpaHistory(overrides = {}) {
+  const nextDepth = state.historyDepth + 1;
+  const entry = captureCurrentHistoryEntry(nextDepth, overrides);
+  state.historyDepth = nextDepth;
+  state.historyEntry = entry;
+  if (typeof window !== "undefined" && window.history?.pushState) {
+    window.history.pushState(entry, "");
+  }
+}
+
+function replaceSpaHistory(overrides = {}) {
+  const entry = captureCurrentHistoryEntry(state.historyDepth, overrides);
+  state.historyEntry = entry;
+  if (typeof window !== "undefined" && window.history?.replaceState) {
+    window.history.replaceState(entry, "");
+  }
+}
+
+function rewindSpaHistoryToRoot() {
+  const prevDepth = state.historyDepth;
+  const rootEntry = captureCurrentHistoryEntry(0, {
+    tab: "home",
+    quizSubView: "hub",
+    conceptLevel: "parts",
+    partKey: null,
+    chapterKey: null,
+    conceptId: null,
+    modalId: null,
+    enteredViaChapters: false,
+    returnContext: null,
+  });
+  state.historyDepth = 0;
+  state.historyEntry = rootEntry;
+  if (typeof window !== "undefined" && window.history) {
+    if (prevDepth > 0 && typeof window.history.go === "function") {
+      state.suppressNextPop = true;
+      window.history.go(-prevDepth);
+    } else if (typeof window.history.replaceState === "function") {
+      window.history.replaceState(rootEntry, "");
+    }
+  }
+}
+
+function closeAllModalsForPopState(keepModalId = null) {
+  for (const id of MODAL_IDS) {
+    if (id === keepModalId) continue;
+    const el = document.getElementById(id);
+    if (el && !el.classList.contains("hidden")) {
+      closeModal(id, { fromPopState: true });
+    }
+  }
+}
+
 function openModal(id) {
-  document.getElementById(id)?.classList.remove("hidden");
-  pushSubHistory();
+  const el = document.getElementById(id);
+  if (!el) return;
+  const wasHidden = el.classList.contains("hidden");
+  el.classList.remove("hidden");
+  if (wasHidden) {
+    pushSpaHistory({ modalId: id });
+  }
 }
 
 function closeModal(id, options = {}) {
   const el = document.getElementById(id);
   if (!el || el.classList.contains("hidden")) return;
+
+  // When user taps ✕ / backdrop / Cancel on a modal that sits on top of history, pop it cleanly!
+  if (
+    options.userBack &&
+    !options.fromPopState &&
+    state.historyDepth > 0 &&
+    state.historyEntry?.modalId === id &&
+    typeof window !== "undefined" &&
+    window.history?.back
+  ) {
+    window.history.back();
+    return;
+  }
+
   el.classList.add("hidden");
   if (id === "quiz-finish-modal") {
     state.pendingFinishTarget = null;
@@ -379,8 +470,8 @@ function closeModal(id, options = {}) {
     resetZoomTransform();
     requestAnimationFrame(() => window.scrollTo({ top: restoreY, behavior: "instant" }));
   }
-  if (!options.fromPopState) {
-    syncHistoryGuard();
+  if (!options.fromPopState && state.historyEntry?.modalId === id) {
+    replaceSpaHistory({ modalId: getTopOpenModalId() });
   }
 }
 
@@ -400,54 +491,134 @@ function restoreReturnScroll(ret) {
   });
 }
 
+function preserveQuizDraftOnLeave() {
+  const isSubmittedMock =
+    state.quiz?.session?.quiz_mode === "mock" && state.quiz?.session?.mock_submitted === true;
+  if (state.quiz && !isSubmittedMock) {
+    if (state.quiz.saveError || state.quizSync.hasSaveError()) {
+      showToast("미저장 답안을 임시 보관했습니다. 이어서 풀기에서 다시 저장할 수 있습니다.");
+    } else if (!state.quizSync.hasPendingTasks()) {
+      const storedSnap = state.snapshot?.settings?.active_session || null;
+      const localSess = state.quiz.session;
+      const alreadySynced =
+        storedSnap &&
+        storedSnap.session_id === localSess.session_id &&
+        Number(storedSnap.current_index || 0) === Number(localSess.current_index || 0) &&
+        JSON.stringify(storedSnap.draft_choices || {}) === JSON.stringify(localSess.draft_choices || {}) &&
+        JSON.stringify(storedSnap.mock_answers || {}) === JSON.stringify(localSess.mock_answers || {});
+      if (!alreadySynced) {
+        persistActiveQuizSession().catch(() => {});
+      }
+    }
+  }
+}
+
+function applySpaHistoryState(target) {
+  if (!target || !target.studynoteNav) {
+    handleAndroidBackAction(true);
+    return;
+  }
+
+  // Never exit a busy grading quiz via popstate
+  if (state.tab === "quiz" && state.quiz?.busy && target.tab !== "quiz") {
+    showToast("채점 저장 중입니다. 잠시만 기다려 주세요.");
+    return;
+  }
+
+  const prevReturnCtx = state.conceptReturnContext;
+  if (state.tab === "quiz" && target.tab !== "quiz") {
+    preserveQuizDraftOnLeave();
+  }
+
+  closeAllModalsForPopState(null);
+
+  state.historyDepth = Number.isInteger(target.depth) && target.depth >= 0 ? target.depth : 0;
+  state.historyEntry = target;
+  state.quizSubView = target.quizSubView || "hub";
+  state.conceptNav = {
+    level: target.conceptLevel || "parts",
+    partKey: target.partKey ?? null,
+    chapterKey: target.chapterKey ?? null,
+    focusConceptId: target.conceptId ?? null,
+    revealedCloze: new Set(),
+  };
+  state.conceptReturnContext = target.returnContext ? { ...target.returnContext } : null;
+
+  let nextTab = target.tab || "home";
+  if (nextTab === "quiz" && !state.quiz) {
+    nextTab = "study";
+  }
+
+  const shouldRestoreScroll =
+    Boolean(prevReturnCtx) &&
+    ((prevReturnCtx.fromTab === "study" && nextTab === "study") ||
+      (prevReturnCtx.fromTab === "quiz" && nextTab === "quiz") ||
+      (prevReturnCtx.fromTab === "summary" && nextTab === "summary"));
+
+  setTab(nextTab, { skipHistory: true, preserveScroll: shouldRestoreScroll });
+  if (shouldRestoreScroll) {
+    restoreReturnScroll(prevReturnCtx);
+  }
+}
+
 function handleAndroidBackAction(fromPopState = false) {
   // 1. Zoom viewer
   if (!els.imageModal?.classList.contains("hidden")) {
-    closeModal("image-modal", { fromPopState });
-    if (!fromPopState) syncHistoryGuard();
+    closeModal("image-modal", { fromPopState, userBack: !fromPopState });
     return true;
   }
 
   // 2. Any other modal/popup/bottom-sheet
   const openMid = getTopOpenModalId();
   if (openMid) {
-    closeModal(openMid, { fromPopState });
-    if (!fromPopState) syncHistoryGuard();
+    closeModal(openMid, { fromPopState, userBack: !fromPopState });
     return true;
   }
 
   // 3 & 4. Concepts drilldown + Wrong Note / Bookmark / Quiz return
   if (state.tab === "concepts") {
     if (state.conceptNav.level === "detail") {
+      if (!fromPopState && state.historyDepth > 0 && (state.conceptReturnContext || state.historyEntry?.enteredViaChapters)) {
+        window.history.back();
+        return true;
+      }
       if (state.conceptReturnContext) {
         const ret = state.conceptReturnContext;
         state.conceptReturnContext = null;
         if (ret.fromTab === "study" && ret.quizSubView) {
           state.quizSubView = ret.quizSubView;
-          setTab("study", { preserveScroll: true, skipHistory: fromPopState });
+          setTab("study", { preserveScroll: true, skipHistory: fromPopState, historyMode: "replace" });
           restoreReturnScroll(ret);
         } else if (ret.fromTab === "quiz" && state.quiz) {
-          setTab("quiz", { preserveScroll: true, skipHistory: fromPopState });
+          setTab("quiz", { preserveScroll: true, skipHistory: fromPopState, historyMode: "replace" });
           restoreReturnScroll(ret);
         } else {
-          setTab(ret.fromTab || "home", { preserveScroll: true, skipHistory: fromPopState });
+          setTab(ret.fromTab || "home", { preserveScroll: true, skipHistory: fromPopState, historyMode: "replace" });
           restoreReturnScroll(ret);
         }
         return true;
       }
       state.conceptNav.level = "chapters";
       state.conceptNav.focusConceptId = null;
+      if (!fromPopState) replaceSpaHistory({ enteredViaChapters: false });
       render();
       window.scrollTo({ top: 0, behavior: "instant" });
-      if (!fromPopState) syncHistoryGuard();
       return true;
     }
     if (state.conceptNav.level === "chapters") {
+      if (!fromPopState && state.historyDepth > 0 && state.historyEntry?.conceptLevel === "chapters") {
+        window.history.back();
+        return true;
+      }
       state.conceptNav.level = "parts";
       state.conceptNav.partKey = null;
+      if (!fromPopState) replaceSpaHistory();
       render();
       window.scrollTo({ top: 0, behavior: "instant" });
-      if (!fromPopState) syncHistoryGuard();
+      return true;
+    }
+    if (!fromPopState && state.historyDepth > 0) {
+      window.history.back();
       return true;
     }
     setTab("home", { skipHistory: fromPopState });
@@ -460,24 +631,10 @@ function handleAndroidBackAction(fromPopState = false) {
       showToast("채점 저장 중입니다. 잠시만 기다려 주세요.");
       return true;
     }
-    const isSubmittedMock =
-      state.quiz?.session?.quiz_mode === "mock" && state.quiz?.session?.mock_submitted === true;
-    if (state.quiz && !isSubmittedMock) {
-      if (state.quiz.saveError || state.quizSync.hasSaveError()) {
-        showToast("미저장 답안을 임시 보관했습니다. 이어서 풀기에서 다시 저장할 수 있습니다.");
-      } else if (!state.quizSync.hasPendingTasks()) {
-        const storedSnap = state.snapshot?.settings?.active_session || null;
-        const localSess = state.quiz.session;
-        const alreadySynced =
-          storedSnap &&
-          storedSnap.session_id === localSess.session_id &&
-          Number(storedSnap.current_index || 0) === Number(localSess.current_index || 0) &&
-          JSON.stringify(storedSnap.draft_choices || {}) === JSON.stringify(localSess.draft_choices || {}) &&
-          JSON.stringify(storedSnap.mock_answers || {}) === JSON.stringify(localSess.mock_answers || {});
-        if (!alreadySynced) {
-          persistActiveQuizSession().catch(() => {});
-        }
-      }
+    preserveQuizDraftOnLeave();
+    if (!fromPopState && state.historyDepth > 0 && state.historyEntry?.tab === "quiz") {
+      window.history.back();
+      return true;
     }
     const target = state.prevTab && state.prevTab !== "quiz" ? state.prevTab : "study";
     setTab(target, { skipHistory: fromPopState });
@@ -486,15 +643,23 @@ function handleAndroidBackAction(fromPopState = false) {
 
   // 6. Quiz subviews (wrong_note / bookmarks) -> Quiz Hub
   if (state.tab === "study" && state.quizSubView !== "hub") {
+    if (!fromPopState && state.historyDepth > 0 && state.historyEntry?.quizSubView !== "hub") {
+      window.history.back();
+      return true;
+    }
     state.quizSubView = "hub";
+    if (!fromPopState) replaceSpaHistory();
     render();
     window.scrollTo({ top: 0, behavior: "instant" });
-    if (!fromPopState) syncHistoryGuard();
     return true;
   }
 
   // 6b. Any non-Home top tab -> Home
   if (state.tab !== "home") {
+    if (!fromPopState && state.historyDepth > 0) {
+      window.history.back();
+      return true;
+    }
     setTab("home", { skipHistory: fromPopState });
     return true;
   }
@@ -831,7 +996,23 @@ function setTab(tabName, options = {}) {
   }
 
   if (!options.skipHistory) {
-    syncHistoryGuard();
+    if (tabName === "home" && !getTopOpenModalId()) {
+      rewindSpaHistoryToRoot();
+    } else if (
+      options.historyMode === "replace" ||
+      (state.historyDepth === 1 &&
+        tabName !== "quiz" &&
+        state.historyEntry?.tab !== "quiz" &&
+        !state.historyEntry?.modalId &&
+        state.historyEntry?.conceptLevel === "parts" &&
+        state.historyEntry?.quizSubView === "hub" &&
+        state.conceptNav.level === "parts" &&
+        state.quizSubView === "hub")
+    ) {
+      replaceSpaHistory();
+    } else {
+      pushSpaHistory();
+    }
   }
 
   applyUiPrefs();
@@ -1435,7 +1616,7 @@ function renderHomeView() {
     ${renderSnapshotSyncErrorBannerHtml()}
     ${
       locked
-        ? `<div class="banner danger">PC 중지 목록 대조 전까지 출제가 잠금되어 있습니다. 하단 <strong>설정</strong>에서 확인해 주세요.</div>`
+        ? `<div class="banner danger">백업 복원 후 최신 문항 정정·제외 목록 확인이 필요합니다. 하단 <strong>설정</strong>에서 정식 팩 또는 정정 목록을 적용해 주세요.</div>`
         : ""
     }
 
@@ -1682,7 +1863,7 @@ async function renderConceptsView() {
         state.conceptNav.partKey = btn.dataset.openPart;
         state.conceptNav.chapterKey = null;
         state.conceptNav.focusConceptId = null;
-        pushSubHistory();
+        pushSpaHistory();
         render();
         window.scrollTo({ top: 0, behavior: "instant" });
       });
@@ -1724,10 +1905,7 @@ async function renderConceptsView() {
     `;
 
     document.getElementById("btn-back-parts")?.addEventListener("click", () => {
-      state.conceptNav.level = "parts";
-      state.conceptNav.partKey = null;
-      render();
-      window.scrollTo({ top: 0, behavior: "instant" });
+      handleAndroidBackAction(false);
     });
 
     for (const btn of els.main.querySelectorAll("[data-open-chapter]")) {
@@ -1739,7 +1917,7 @@ async function renderConceptsView() {
         state.conceptNav.chapterKey = ch.chapterKey;
         state.conceptNav.focusConceptId = null;
         state.conceptNav.revealedCloze = new Set();
-        pushSubHistory();
+        pushSpaHistory({ enteredViaChapters: true });
         render();
         window.scrollTo({ top: 0, behavior: "instant" });
       });
@@ -1976,6 +2154,7 @@ async function renderConceptsView() {
     state.conceptNav.partKey = prevFlat.part.partKey;
     state.conceptNav.chapterKey = prevFlat.chapter.chapterKey;
     state.conceptNav.focusConceptId = null;
+    replaceSpaHistory({ enteredViaChapters: Boolean(state.historyEntry?.enteredViaChapters) });
     render();
     window.scrollTo({ top: 0, behavior: "instant" });
   });
@@ -1985,6 +2164,7 @@ async function renderConceptsView() {
     state.conceptNav.partKey = nextFlat.part.partKey;
     state.conceptNav.chapterKey = nextFlat.chapter.chapterKey;
     state.conceptNav.focusConceptId = null;
+    replaceSpaHistory({ enteredViaChapters: Boolean(state.historyEntry?.enteredViaChapters) });
     render();
     window.scrollTo({ top: 0, behavior: "instant" });
   });
@@ -2202,9 +2382,7 @@ function renderWrongNoteSubview(activeCert, data) {
   `;
 
   document.getElementById("btn-wn-back")?.addEventListener("click", () => {
-    state.quizSubView = "hub";
-    render();
-    window.scrollTo({ top: 0, behavior: "instant" });
+    handleAndroidBackAction(false);
   });
 
   document.getElementById("btn-wn-retry-all")?.addEventListener("click", () => {
@@ -2354,9 +2532,7 @@ function renderBookmarksSubview(activeCert, data) {
   `;
 
   document.getElementById("btn-bm-back")?.addEventListener("click", () => {
-    state.quizSubView = "hub";
-    render();
-    window.scrollTo({ top: 0, behavior: "instant" });
+    handleAndroidBackAction(false);
   });
 
   document.getElementById("btn-bm-retry-all")?.addEventListener("click", () => {
@@ -2624,14 +2800,14 @@ function renderQuizHubView() {
 
   document.getElementById("btn-open-wrong-note")?.addEventListener("click", () => {
     state.quizSubView = "wrong_note";
-    pushSubHistory();
+    pushSpaHistory();
     render();
     window.scrollTo({ top: 0, behavior: "instant" });
   });
 
   document.getElementById("btn-open-bookmarks")?.addEventListener("click", () => {
     state.quizSubView = "bookmarks";
-    pushSubHistory();
+    pushSpaHistory();
     render();
     window.scrollTo({ top: 0, behavior: "instant" });
   });
@@ -4676,10 +4852,10 @@ async function handlePcTombstonesFileSelect(file) {
     const res = await applyPcTombstonesAtomic(payload);
     notifyDbChanged("tombstones_confirm");
     await refreshSnapshot();
-    showToast(`PC 중지 목록 대조 완료 (세대 ${res.generation})`);
+    showToast(`문항 정정·제외 목록 반영 완료 (적용 ${state.snapshot?.tombstones?.length ?? 0}건)`);
     render();
   } catch (err) {
-    showToast(`중지 목록 대조 실패: ${err.message}`);
+    showToast(`문항 정정·제외 목록 반영 실패: ${err.message}`);
   }
 }
 
@@ -4818,8 +4994,8 @@ function renderSettingsView() {
         <span class="settings-row-left">
           ${svgIcon("monitor-sync")}
           <span>
-            <div class="settings-row-title">PC 중지목록 대조</div>
-            <div class="settings-row-sub">tombstones.json · 누적 ${state.snapshot.tombstones.length}건 (세대 ${state.snapshot.tombstoneMeta.generation})</div>
+            <div class="settings-row-title">문항 정정·제외 목록 반영</div>
+            <div class="settings-row-sub">문항 정정·제외 목록 · 적용 ${state.snapshot.tombstones.length}건</div>
           </span>
         </span>
         <span class="cert-chevron">${CHEVRON_RIGHT_SVG}</span>
@@ -5215,17 +5391,13 @@ function wireGlobalEvents() {
     handleAndroidBackAction();
   });
 
-  // Android Hardware Back & Gesture Back Listener with Exact Guard Sync (Codex §150 #8)
-  window.addEventListener("popstate", () => {
+  // Android Hardware Back & Gesture Back Listener — TRUE SPA History Pop (ZERO pushState in popstate! v1.6.0)
+  window.addEventListener("popstate", (ev) => {
     if (state.suppressNextPop) {
       state.suppressNextPop = false;
       return;
     }
-    state.historyGuardActive = false;
-    const handled = handleAndroidBackAction(true);
-    if (handled && !isAtAppRoot()) {
-      syncHistoryGuard();
-    }
+    applySpaHistoryState(ev.state);
   });
 
   // Active Session Conflict Modal Handlers (Codex §150 #3, §156 #2, §164 #1)
@@ -5290,7 +5462,9 @@ function wireGlobalEvents() {
   }
 
   for (const closeEl of document.querySelectorAll("[data-close-modal]")) {
-    closeEl.addEventListener("click", () => closeModal(closeEl.dataset.closeModal));
+    closeEl.addEventListener("click", () =>
+      closeModal(closeEl.dataset.closeModal, { userBack: true })
+    );
   }
 
   els.pastExamForm?.addEventListener("submit", async (e) => {
@@ -5486,6 +5660,7 @@ async function boot() {
     if (state.tab === "settings") render();
   });
   requestPersistentStorage();
+  initSpaHistoryRoot();
   setTab("home", { skipHistory: true });
 }
 

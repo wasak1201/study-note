@@ -36,6 +36,7 @@ import {
 } from "../app/js/engine.js";
 import {
   buildRealisticMockExam,
+  buildSpaHistoryEntry,
   createCrossTabSyncTracker,
   createQuizSyncController,
   createSummaryPrintController,
@@ -85,6 +86,7 @@ import {
   assertSafeSvgBytes,
   buildSummaryPrintHtml,
   detectZipPackFormat,
+  formatPrintTimestamp,
   getInstalledCerts,
   gradeMockExamBulk,
   isSafeSvgText,
@@ -3025,4 +3027,121 @@ test("30. §174 Regression: Blocked last mock question separates exit from submi
   assert.ok(htmlMasked.includes("고려 통치 체제"));
   assert.ok(!htmlMasked.includes("SECRET_EXPLANATION_TOKEN_174"));
   assert.ok(htmlMasked.includes("진행 중 모의고사 문항 1건 자동 제외"));
+});
+
+test("31. v1.6.0 Regressions: SPA History Stack, Part 06 Chapter Split, PDF Print Dedup/Layout/Typography & Settings Labels", () => {
+  // 1. SPA History Stack entry structure + zero pushState inside popstate
+  const root = buildSpaHistoryEntry({ tab: "home" }, 0);
+  const detail = buildSpaHistoryEntry(
+    { tab: "concepts", conceptLevel: "detail", partKey: "kh_modern_open", chapterKey: "ch28", enteredViaChapters: true },
+    3
+  );
+  assert.equal(root.studynoteNav, true);
+  assert.equal(root.depth, 0);
+  assert.equal(detail.depth, 3);
+  assert.equal(detail.enteredViaChapters, true);
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "app/js/app.js"), "utf-8");
+  const popMatch = appSrc.match(/window\.addEventListener\("popstate"[\s\S]*?\}\);/);
+  assert.ok(popMatch, "popstate listener must exist");
+  assert.ok(!popMatch[0].includes("pushState"), "popstate MUST NOT call pushState (Android Chrome History Intervention)");
+  assert.ok(!popMatch[0].includes("syncHistoryGuard"), "legacy syncHistoryGuard must be removed from popstate");
+  assert.match(appSrc, /initSpaHistoryRoot\(/);
+  assert.match(appSrc, /pushSpaHistory\(/);
+  assert.match(appSrc, /applySpaHistoryState\(/);
+
+  // 2. Part 06 sc.chapter fallback splits ch28..ch33 into 6 distinct chapters even without unit_title
+  const p06StoredMap = new Map();
+  for (let ch = 28; ch <= 33; ch++) {
+    for (let s = 1; s <= 2; s++) {
+      const cid = `KH-P06-C${ch}-S0${s}`;
+      p06StoredMap.set(cid, {
+        concept_id: cid,
+        exam_id: "kh-advanced",
+        unit_id: "kh_modern_open",
+        chapter: ch,
+        title: `테스트 개념 ${ch}-${s}`,
+        status: "verified",
+        human_checked: true,
+        approved_at: "2026-12-29T11:56:00+09:00",
+        body: `기본서 본문 ${ch}-${s}`,
+        pitfalls: `기본서 함정 ${ch}-${s}`,
+        memory_tip: `기본서 암기팁 ${ch}-${s}`,
+      });
+    }
+  }
+  const linkedQ = {
+    id: "H-000901",
+    revision: 1,
+    exam_id: "kh-advanced",
+    unit_id: "kh_modern_open",
+    question_type: "mcq",
+    status: "verified",
+    stem: "테스트 문항",
+    choices: [
+      { id: "A", text: "1" },
+      { id: "B", text: "2" },
+    ],
+    answer: { grading_mode: "auto_mcq", correct_choice_id: "A" },
+    explanation: {
+      core: "문항 핵심 해설",
+      detail: "문항 중복 본문 — 기본서에 있으면 병합 금지",
+      pitfalls: "문항 중복 함정 — 기본서에 있으면 병합 금지",
+      memory_tip: "문항 중복 암기팁 — 기본서에 있으면 병합 금지",
+      concept_ids: ["KH-P06-C28-S01"],
+    },
+    verification: { human_checked: true, approved_at: "2026-12-29T11:56:00+09:00" },
+    validity: { standard_version: "KH-ADV-2026", law_expiry_type: "no_expiry", review_due_date: "2099-12-31" },
+    references: [{ org: "국사편찬위원회", doc_title: "테스트", section_or_page: "1", fact_check_level: "confirmed", rights_status: "own_work" }],
+  };
+  const catP06 = buildVerifiedConceptCatalog({
+    packs: [],
+    questions: [linkedQ],
+    storedConceptMap: p06StoredMap,
+    progressMap: new Map(),
+    tombstoneKeys: new Set(),
+    tombstoneMeta: { generation: 1, pc_confirmed: true, by_exam: { "kh-advanced": { generation: 1, pc_confirmed: true } } },
+    passageMap: new Map(),
+    mediaKeys: new Set(),
+    targetStandardsByExam: new Map([["kh-advanced", "KH-ADV-2026"]]),
+    unitMap: new Map(),
+  });
+  const chKeys = new Set(catP06.concepts.map((c) => c.chapterCode || c.chapterId));
+  assert.equal(chKeys.size, 6, "Part 06 must split into 6 distinct chapters via sc.chapter fallback");
+
+  // 3. No duplication when textbook concept already defines body/pitfalls/memory_tip
+  const c28 = catP06.conceptMap.get("KH-P06-C28-S01");
+  assert.equal(c28.detail, "기본서 본문 28-1");
+  assert.equal(c28.pitfalls, "기본서 함정 28-1");
+  assert.equal(c28.memoryTip, "기본서 암기팁 28-1");
+
+  // 4. PDF typography: formatted timestamp, no double numbering, zero space after bold particle, print CSS rules
+  assert.equal(formatPrintTimestamp("2026-12-29T13:10:31+09:00"), "2026.12.29 13:10");
+  const pdfHtml = buildSummaryPrintHtml({
+    certName: "한국사 심화",
+    createdAt: "2026-12-29T13:10:31+09:00",
+    pinnedConcepts: [
+      { title: "22-1. 비변사의 기능 확대", partLabel: "Part 05", printBodyHtml: renderConceptDetailHtml("**비변사**는 **임진왜란**을 거치며 확대") },
+      { title: "무번호 개념 제목", partLabel: "Part 01" },
+    ],
+    pinnedQuestions: [],
+  });
+  assert.ok(pdfHtml.includes("2026.12.29 13:10"));
+  assert.ok(!pdfHtml.includes("2026-12-29T13:10:31+09:00"));
+  assert.ok(pdfHtml.includes("<span>22-1. 비변사의 기능 확대</span>"));
+  assert.ok(!pdfHtml.includes("1. 22-1."));
+  assert.ok(pdfHtml.includes("<span>2. 무번호 개념 제목</span>"));
+  assert.ok(pdfHtml.includes('<strong class="theory-key">비변사</strong>는 <strong class="theory-key">임진왜란</strong>을'));
+
+  const cssSrc = fs.readFileSync(path.join(ROOT, "app/styles/main.css"), "utf-8");
+  assert.match(cssSrc, /\.ps-item\s*\{[\s\S]*?break-inside:\s*auto;/);
+  assert.match(cssSrc, /\.ps-item-head\s*\{[\s\S]*?break-after:\s*avoid;/);
+  assert.match(cssSrc, /\.ps-pitfall\s*\{[\s\S]*?break-inside:\s*avoid;/);
+  assert.match(cssSrc, /\.ps-tip\s*\{[\s\S]*?break-inside:\s*avoid;/);
+  assert.match(cssSrc, /\.print-sheet\s+\.theory-key[\s\S]*?padding:\s*0\s*!important;/);
+
+  // 5. Settings UI developer labels polished
+  assert.ok(!appSrc.includes("PC 중지목록 대조"));
+  assert.ok(!appSrc.includes("tombstones.json · 누적"));
+  assert.match(appSrc, /문항 정정·제외 목록 · 적용/);
 });

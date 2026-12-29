@@ -101,9 +101,20 @@ def _load_textbook_concepts(
             for u in (raw.get("units") or [])
             if isinstance(raw, dict) and isinstance(u, dict) and u.get("unit_id")
         }
+        file_title = raw.get("title") if isinstance(raw, dict) else None
+        file_chapter = raw.get("chapter") if isinstance(raw, dict) else None
         for c in items:
             if not isinstance(c, dict):
                 continue
+            c = dict(c)
+            ch_num = c.get("chapter") if isinstance(c.get("chapter"), int) else (file_chapter if isinstance(file_chapter, int) else None)
+            if not c.get("unit_title") and isinstance(file_title, str) and file_title.strip():
+                c["unit_title"] = file_title.strip()
+            if ch_num is not None:
+                c.setdefault("chapter_code", f"ch{ch_num:02d}")
+                c.setdefault("chapter_order", ch_num)
+                if not c.get("chapter_title") and c.get("unit_title"):
+                    c["chapter_title"] = c["unit_title"]
             cid = c.get("concept_id")
             if not cid or not c.get("exam_id") or not c.get("title"):
                 raise ValueError(f"기본서 개념 필수 필드(concept_id/exam_id/title) 누락: {fp}")
