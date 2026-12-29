@@ -929,7 +929,7 @@ async function registerServiceWorkerAsync() {
     if (hadController && !registerServiceWorkerAsync._wiredControllerChange) {
       registerServiceWorkerAsync._wiredControllerChange = true;
       navigator.serviceWorker.addEventListener("controllerchange", () => {
-        showToast(`최신 앱 버전(v${APP_VERSION}) 캐시가 적용되었습니다. 새로고침하면 최신 화면이 반영됩니다.`);
+        showToast("새 앱 버전이 준비되었습니다. 설정의 '업데이트 확인 · 새로고침'을 눌러 적용하세요.");
       });
     }
     const reg = await navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" });
@@ -5123,6 +5123,16 @@ function renderSettingsView() {
         </span>
         <span class="muted" style="font-size:0.76rem;font-weight:700;">신고 ${reportedList.length}건</span>
       </div>
+      <button id="btn-app-check-update" class="settings-row" type="button">
+        <span class="settings-row-left">
+          ${svgIcon("refresh")}
+          <span>
+            <div class="settings-row-title">업데이트 확인 · 새로고침</div>
+            <div class="settings-row-sub">최신 앱 버전을 확인하고 즉시 다시 불러옵니다 (학습 기록 유지)</div>
+          </span>
+        </span>
+        <span class="cert-chevron">${CHEVRON_RIGHT_SVG}</span>
+      </button>
       <div class="settings-row static-row">
         <span class="settings-row-left">
           ${svgIcon("file-text")}
@@ -5236,6 +5246,41 @@ function renderSettingsView() {
       render();
     });
   }
+
+  document.getElementById("btn-app-check-update")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (btn?.disabled) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      showToast("오프라인 상태입니다. 인터넷에 연결된 상태에서 다시 눌러 주세요.");
+      return;
+    }
+    if (btn) btn.disabled = true;
+    showToast("최신 앱 버전을 확인하고 있습니다...");
+    try {
+      if ("serviceWorker" in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) {
+          await reg.update();
+          const installing = reg.installing || reg.waiting;
+          if (installing && installing.state !== "activated") {
+            await Promise.race([
+              new Promise((resolve) => {
+                installing.addEventListener("statechange", () => {
+                  if (installing.state === "installed" || installing.state === "activated" || installing.state === "redundant") {
+                    resolve();
+                  }
+                });
+              }),
+              new Promise((resolve) => setTimeout(resolve, 4000)),
+            ]);
+          }
+        }
+      }
+    } catch {
+      // Proceed with reload even if SW update check throws transiently
+    }
+    window.location.reload();
+  });
 
   document.getElementById("btn-toggle-dark")?.addEventListener("click", async () => {
     state.uiPrefs.theme = state.uiPrefs.theme === "dark" ? "light" : "dark";

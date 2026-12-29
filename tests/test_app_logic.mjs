@@ -3140,8 +3140,11 @@ test("31. v1.6.0 Regressions: SPA History Stack, Part 06 Chapter Split, PDF Prin
   assert.match(cssSrc, /\.ps-tip\s*\{[\s\S]*?break-inside:\s*avoid;/);
   assert.match(cssSrc, /\.print-sheet\s+\.theory-key[\s\S]*?padding:\s*0\s*!important;/);
 
-  // 5. Settings UI developer labels polished
+  // 5. Settings UI developer labels polished & manual PWA update/reload button wired (v1.6.1)
   assert.ok(!appSrc.includes("PC 중지목록 대조"));
   assert.ok(!appSrc.includes("tombstones.json · 누적"));
   assert.match(appSrc, /문항 정정·제외 목록 · 적용/);
+  assert.match(appSrc, /id="btn-app-check-update"/);
+  assert.match(appSrc, /업데이트 확인 · 새로고침/);
+  assert.match(appSrc, /window\.location\.reload\(\)/);
 });
