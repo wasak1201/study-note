@@ -1,11 +1,11 @@
 # 합격노트(StudyNote) 순차 인계 상태 (HANDOFF)
 
 ```yaml
-current_step: PWA v1.5.1 Section 176 - focused recheck PASS
+current_step: PWA v1.5.1 Section 177 - Official Release Deployed & Verified
 next_agent: user
-status: READY_FOR_USER
+status: RELEASED
 codex_review_session: orca_session_id:e5f7db4b-f4d7-4383-9a7f-48bbfb6eae41
-updated_at: 2026-12-29T11:53:00+09:00
+updated_at: 2026-12-29T12:05:00+09:00
 allowed_files:
   - docs/HANDOFF.md
   - docs/PAST_EXAM_DESIGN_REPORT.md
@@ -4209,3 +4209,50 @@ ch41~45 기본서 6개념의 본문·요약·흐름·연표·비교표·함정·
 2. PDF 인쇄 영역 표시 제한 및 정리 — PASS. 기본 숨김 및 본문·인쇄 영역 이중 CSS 조건, 세션 변경·초기화·출력 차단·인쇄 종료/취소 시 DOM과 임시 URL 정리, 이미지 준비 중 세대·세션 재검사 확인. 실제 출력 함수와 DOM 대역에서 수동 출력 1회 후 afterprint로 해설 제거, 미제출 문항만 남은 상태에서 재시도 및 브라우저 beforeprint 후 인쇄 영역 비어 있음과 추가 출력 0회 확인.
 
 §175의 Chrome·IndexedDB E2E는 인계 결과이며 이번에는 직접 재실행하지 않았다. 기존 블라인드 결과 45파일 미열람·미변경. 사용자 승인 전 verified 승격·정식 팩 빌드·GitHub 배포 보류 유지.
+
+---
+
+## 177. 합격노트(StudyNote) v1.5.1 최종 승인 · 정식 통합팩 v1.1.0 빌드 · GitHub Pages 정식 배포 완료 (`Antigravity / Gemini`)
+
+- **최종 승인·배포 완료 시각:** `2026-12-29T12:05:00+09:00` (콘텐츠 최종 승인 스탬프: `2026-12-29T11:56:00+09:00`)
+- **최종 버전:**
+  - **PWA 앱 버전:** `v1.5.1` (`APP_VERSION = "1.5.1"`)
+  - **Service Worker 캐시 버전:** `v1.5.1-20261229` (`studynote-shell:/study-note/:v1.5.1-20261229`, `updateViaCache: "none"` + `cache: "reload"` + 구 캐시 자동 삭제)
+  - **정식 통합 콘텐츠 팩 버전:** `v1.1.0` (기존 `v1.0.0` 설치 사용자 SemVer 업그레이드 호환)
+
+### 1) 콘텐츠 최종 `verified` 승격 및 정합성 확인
+- **대상:** 한국사능력검정시험 심화 **9개 파트 · 45개 챕터(`ch01`~`ch45`) · 87개 개념 · 361개 문항**
+- **승격 내역:**
+  - `textbooks/kh/ch01.json`~`ch45.json`: 87개 개념 전원 `status: "verified"`, `human_checked: true`, `approved_at: "2026-12-29T11:56:00+09:00"` 확정 (문항·개념 `revision` 유지로 기존 학습 기록·백업 호환).
+  - `data/questions/kh/ch01_batch01.json`~`ch45_batch01.json` 및 통합본 `data/questions/kh/kh_advanced_full_final.json`: 361문항 전원 `status: "verified"`, `verification.human_checked: true`, `verification.approved_at: "2026-12-29T11:56:00+09:00"`, 실제 최종 승인 이력 기록.
+  - 파일럿(`data/pilot/kh_draft.json`)·샘플(`samples/sample_bank.json`) 문항 ID 중복 **0건**.
+  - 미디어 자산 171건(SVG 도판 87종 `own_work` + 실물 사진 84종 `open_license_personal_study`/`verified_license`, 전원 `license`·`source_url` 메타 완비) 누락 **0건**.
+  - 기존 블라인드 결과 `data/questions/kh/*_blind_result.json` **45파일 원형 보존** (`git diff` 0건).
+
+### 2) 정식 통합팩 빌드 산출물 (로컬 비공개 `dist/packs/`, `.gitignore` 제외)
+1. **공식 Strict 9-Gate 통합팩 (`.studynote.zip`, 권장 정식팩):**
+   - 파일 경로: `dist/packs/kh-advanced-final-1.1.0.studynote.zip`
+   - `pack_id`: `kh-advanced-final` | `pack_version`: `1.1.0` | `pack_type`: `full` | `tombstone_generation`: `1`
+   - 용량: `11,791,034 bytes` (`11.24 MB`) | 항목: 177개 (87개념 · 361문항 · 87 SVG · 84 실물 사진 · `tombstones.json` 포함)
+   - SHA-256: `61989a48d4a4a8ae5c9fbb47b640936233c3086b771ece1f45b1286e38c1ca67`
+   - 동반 출력: `dist/packs/tombstones.json` (`tombstone_generation: 1`)
+2. **표준 멀티자격증 `.zip` 호환 배포본 (`cert-kh-advanced-final@1.1.0`):**
+   - 파일 경로: `dist/packs/kh_advanced_final_v1.1.0.zip`
+   - `pack_id`: `cert-kh-advanced-final` | `cert_id`: `kh-advanced` | `pack_version`: `1.1.0`
+   - 용량: `11,968,506 bytes` (`11.41 MB`) | 항목: 262개 (45개 기본서 JSON · 45개 문항 JSON · 87 SVG · 84 실물 사진)
+   - SHA-256: `e46d9f7d6715cd87681e2d9f68b561b4932025a3a9bed8224c9cc5c259d837a4`
+
+### 3) 최종 검증 및 배포 확인 결과
+- `node tests/test_app_logic.mjs`: **30/30 PASS**
+- `python -m unittest discover -s tests`: **18/18 PASS**
+- `python tools/validate_bank.py` (45개 개별 챕터 + `kh_advanced_full_final.json`): **ERROR 0건 / WARNING 0건**
+- `python tools/build_pack.py` strict 빌드(가드 테스트 플래그 미사용): **성공** (verified 361/361, 제외 0건, 개념 87/87)
+- **실제 Chrome 릴리스 E2E (`verify_release_v1_5_1.mjs`, 모바일 390×844 · IndexedDB · Service Worker):** **4/4 PASS (콘솔 에러 0건)**
+  1. 구 캐시(`v1.4.1`, `v1.5.1`) 자동 삭제 및 `v1.5.1-20261229` 캐시 활성화·오프라인 준비(`missingCount: 0`) 확인
+  2. `v1.0.0` → `v1.1.0` 업그레이드 및 `v1.1.0` 재설치, **9개 파트 · 87개념 · 361문항** 정상 인식, 오답노트·북마크·수동 암기요약 3자 독립성, `v1.0.0` 백업의 `v1.1.0` 복원 호환성 및 9-Gate 장치 재확인 검증
+  3. 50문항·100점 실전 모의고사 제출 전 스포일러 0건·일괄 채점 및 등급 판정, 수동 PDF 인쇄 및 `afterprint` 즉시 정리 확인
+  4. 모바일 390px 가로 넘침 0건, 개념 3단계 드릴다운·뒤로가기, 실제 오프라인(`Network offline`) 재부팅 정상 동작 확인
+- **GitHub 배포 및 실제 URL 검증:**
+  - 정식 릴리스 커밋: `1e1e323febe85dcf8284ec18a99bb482c50fb337` (`origin/main`, 일반 fast-forward Push, 비공개 콘텐츠/사진/블라인드 결과/임시 파일 미포함 확인)
+  - GitHub Actions `Deploy StudyNote app/ to GitHub Pages` (Run `#52437871050`): **`completed / success`** (`2026-12-29T03:03:27Z`)
+  - 실제 배포 URL: `https://wasak1201.github.io/study-note/` — HTTP 200, `APP_VERSION = "1.5.1"`, `CACHE_VERSION = "v1.5.1-20261229"`, 실 Chrome 접속 시 콘솔 에러 0건·빈 앱 셸 정상 렌더링·`studynote-shell:/study-note/:v1.5.1-20261229` SW 활성화 확인 완료.
