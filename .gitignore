@@ -13,6 +13,7 @@ textbooks/
 data/
 packs/
 docs/*.diff
+docs/design_refs/
 *.studynote.zip
 tombstones.json
 

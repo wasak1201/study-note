@@ -1,4 +1,4 @@
-export const APP_VERSION = "1.4.1";
+export const APP_VERSION = "1.5.1";
 export const DB_NAME = "studynote_db_v1";
 export const DB_VERSION = 2;
 export const BACKUP_FORMAT_VERSION = "1.0.0";
@@ -38,6 +38,214 @@ export const CERT_DEFAULTS = {
   },
 };
 
+/**
+ * Canonical 9-Part classification for Korean History Advanced (kh-advanced).
+ * Single source of truth shared by Concept Book, Quiz Hub, Home Stats, and Realistic Mock Exam.
+ * Ordering is strictly by `order` (1..9), never by string comparison or load order.
+ */
+export const KH_CANONICAL_PARTS = [
+  {
+    unit_id: "kh_prehistory",
+    part_code: "P01",
+    order: 1,
+    title: "Part 01. 선사 시대와 초기 국가",
+    short_title: "선사·초기 국가",
+    chapter_range: "ch01~ch03",
+    expected_questions: 24,
+    mock_quota: 3,
+    era_group: "premodern",
+  },
+  {
+    unit_id: "kh_ancient",
+    part_code: "P02",
+    order: 2,
+    title: "Part 02. 고대·남북국 시대",
+    short_title: "고대·남북국",
+    chapter_range: "ch04~ch09",
+    expected_questions: 49,
+    mock_quota: 8,
+    era_group: "premodern",
+  },
+  {
+    unit_id: "kh_goryeo",
+    part_code: "P03",
+    order: 3,
+    title: "Part 03. 고려 시대",
+    short_title: "고려 시대",
+    chapter_range: "ch10~ch15",
+    expected_questions: 48,
+    mock_quota: 7,
+    era_group: "premodern",
+  },
+  {
+    unit_id: "kh_joseon_early",
+    part_code: "P04",
+    order: 4,
+    title: "Part 04. 조선 전기",
+    short_title: "조선 전기",
+    chapter_range: "ch16~ch21",
+    expected_questions: 48,
+    mock_quota: 6,
+    era_group: "premodern",
+  },
+  {
+    unit_id: "kh_joseon_late",
+    part_code: "P05",
+    order: 5,
+    title: "Part 05. 조선 후기",
+    short_title: "조선 후기",
+    chapter_range: "ch22~ch27",
+    expected_questions: 48,
+    mock_quota: 6,
+    era_group: "premodern",
+  },
+  {
+    unit_id: "kh_modern_open",
+    part_code: "P06",
+    order: 6,
+    title: "Part 06. 개항기·대한제국",
+    short_title: "개항기·대한제국",
+    chapter_range: "ch28~ch33",
+    expected_questions: 48,
+    mock_quota: 6,
+    era_group: "modern",
+  },
+  {
+    unit_id: "kh_colonial",
+    part_code: "P07",
+    order: 7,
+    title: "Part 07. 일제 강점기",
+    short_title: "일제 강점기",
+    chapter_range: "ch34~ch37",
+    expected_questions: 32,
+    mock_quota: 6,
+    era_group: "modern",
+  },
+  {
+    unit_id: "kh_contemporary",
+    part_code: "P08",
+    order: 8,
+    title: "Part 08. 현대 사회",
+    short_title: "현대 사회",
+    chapter_range: "ch38~ch40",
+    expected_questions: 24,
+    mock_quota: 5,
+    era_group: "modern",
+  },
+  {
+    unit_id: "kh_special",
+    part_code: "P09",
+    order: 9,
+    title: "Part 09. 주제 특강 5종",
+    short_title: "주제 특강 5종",
+    chapter_range: "ch41~ch45",
+    expected_questions: 40,
+    mock_quota: 3,
+    era_group: "thematic",
+  },
+];
+
+export const KH_CANONICAL_PART_MAP = new Map(KH_CANONICAL_PARTS.map((p) => [p.unit_id, p]));
+
+/**
+ * Resolves canonical part metadata by official unit_id (never relying on arbitrary pack load order).
+ */
+export function getCanonicalPartMeta(examId, unitId, fallbackTitle = "", fallbackOrder = 99) {
+  if (examId === "kh-advanced" && unitId && KH_CANONICAL_PART_MAP.has(unitId)) {
+    const p = KH_CANONICAL_PART_MAP.get(unitId);
+    return {
+      unit_id: p.unit_id,
+      partKey: p.unit_id,
+      partCode: p.part_code,
+      title: p.title,
+      shortTitle: p.short_title,
+      order: p.order,
+    };
+  }
+  return {
+    unit_id: unitId || "general",
+    partKey: unitId || fallbackTitle || "general",
+    partCode: "",
+    title: fallbackTitle || unitId || "기본 파트",
+    shortTitle: fallbackTitle || unitId || "기본 파트",
+    order: Number.isFinite(Number(fallbackOrder)) ? Number(fallbackOrder) : 99,
+  };
+}
+
+/**
+ * Classifies whether a pack is a legacy sample/pilot/preview/partial test pack.
+ */
+export function isLegacyOrSamplePack(pack) {
+  if (!pack || typeof pack !== "object") return false;
+  if (pack.is_sample === true || pack.guard_test_only === true) return true;
+  const pid = String(pack.pack_id || "").toLowerCase();
+  return (
+    pid.includes("pilot") ||
+    pid.includes("sample") ||
+    pid.includes("preview") ||
+    pid.includes("guard-test") ||
+    /^kh-part01-(full|questions|textbook)/.test(pid)
+  );
+}
+
+/**
+ * Non-destructive active pack resolver per exam.
+ * When a production content pack is installed alongside older pilot/sample/preview packs
+ * for the same certification, active study/concepts/quiz/stats scope automatically selects
+ * the production pack(s) + user-registered past packs without deleting any stored data.
+ */
+export function getActivePackIdsForExam(snapshot, examId) {
+  const packs = (snapshot?.packs || []).filter((p) => {
+    if (!examId) return true;
+    if (p.cert_id === examId) return true;
+    return Array.isArray(p.exam_ids) && p.exam_ids.includes(examId);
+  });
+  if (packs.length === 0) return new Set();
+
+  const userPastPacks = packs.filter((p) => p.is_user_past_pack || String(p.pack_id || "").startsWith(USER_PAST_PACK_PREFIX));
+  const contentPacks = packs.filter((p) => !userPastPacks.includes(p));
+  const prodPacks = contentPacks.filter((p) => !isLegacyOrSamplePack(p));
+
+  const chosen = prodPacks.length > 0 ? [...prodPacks, ...userPastPacks] : [...contentPacks, ...userPastPacks];
+
+  // If multiple production full packs exist for the same exam, prioritize strictly by
+  // latest SemVer pack_version -> latest installed_at -> standard_cert_zip tie-breaker
+  // (never picking an older pack merely because it had more questions; Codex §150 #6).
+  const fullProdPacks = prodPacks.filter((p) => (p.pack_type || "full") === "full");
+  if (fullProdPacks.length > 1) {
+    fullProdPacks.sort((a, b) => {
+      const verCmp = compareSemver(b.pack_version, a.pack_version);
+      if (verCmp !== null && verCmp !== 0) return verCmp;
+      const instCmp = String(b.installed_at || "").localeCompare(String(a.installed_at || ""));
+      if (instCmp !== 0) return instCmp;
+      const aStd = a.pack_format === "standard_cert_zip" ? 1 : 0;
+      const bStd = b.pack_format === "standard_cert_zip" ? 1 : 0;
+      return bStd - aStd;
+    });
+    const winner = fullProdPacks[0];
+    const nonFullProd = prodPacks.filter((p) => (p.pack_type || "full") !== "full");
+    return new Set([winner.pack_id, ...nonFullProd.map((p) => p.pack_id), ...userPastPacks.map((p) => p.pack_id)]);
+  }
+
+  return new Set(chosen.map((p) => p.pack_id));
+}
+
+export const KH_MOCK_EXAM_CONFIG = {
+  totalQuestions: 50,
+  totalPoints: 100,
+  pointDistribution: {
+    3: 10, // 10 × 3점 = 30점
+    2: 30, // 30 × 2점 = 60점
+    1: 10, // 10 × 1점 = 10점
+  },
+  grades: [
+    { minScore: 80, grade: "1급", passed: true, label: "심화 1급 합격" },
+    { minScore: 70, grade: "2급", passed: true, label: "심화 2급 합격" },
+    { minScore: 60, grade: "3급", passed: true, label: "심화 3급 합격" },
+    { minScore: 0, grade: "불합격", passed: false, label: "불합격 (60점 미만)" },
+  ],
+};
+
 export const PACK_TYPE_LABELS = {
   full: "전체 통합본 팩",
   questions: "문제 팩",
@@ -70,10 +278,6 @@ export const EXAM_SUBTITLES = {
   "gas-practical": "복합형 · 단답·서술·계산",
 };
 
-/**
- * Reference exam format for Timed Practice / Mock Exam mode.
- * When eligible verified questions < fullCount, UI labels it strictly as "시간 제한 연습 (가능 N문항)".
- */
 export const EXAM_TIMED_DEFAULTS = {
   "kh-advanced": { fullCount: 50, fullMinutes: 80 },
   "kbs-korean": { fullCount: 100, fullMinutes: 120 },
@@ -82,10 +286,6 @@ export const EXAM_TIMED_DEFAULTS = {
 
 export const USER_PAST_PACK_PREFIX = "user-past-";
 
-/**
- * Official past exam registration policy per certification.
- * Zero external scraping/bundling: users register only their personally verified official past items locally.
- */
 export const EXAM_PAST_CONFIG = {
   "kh-advanced": {
     enabled: true,
@@ -97,15 +297,7 @@ export const EXAM_PAST_CONFIG = {
     defaultUnitTitle: "공식 기출 (직접 등록)",
     defaultUnits: [
       { unit_id: "kh_past_general", title: "공식 기출 (미분류)", order: 90 },
-      { unit_id: "kh_prehistory", title: "선사 시대와 국가의 형성", order: 1 },
-      { unit_id: "kh_ancient", title: "고대·남북국 시대", order: 2 },
-      { unit_id: "kh_goryeo", title: "고려 시대", order: 3 },
-      { unit_id: "kh_joseon_early", title: "조선 전기", order: 4 },
-      { unit_id: "kh_joseon_late", title: "조선 후기", order: 5 },
-      { unit_id: "kh_modern_open", title: "개항기 (근대 태동기)", order: 6 },
-      { unit_id: "kh_colonial", title: "일제 강점기", order: 7 },
-      { unit_id: "kh_contemporary", title: "현대 사회", order: 8 },
-      { unit_id: "kh_special", title: "주제 특강 5종", order: 9 },
+      ...KH_CANONICAL_PARTS.map((p) => ({ unit_id: p.unit_id, title: p.title, order: p.order })),
     ],
   },
   "kbs-korean": {
@@ -145,9 +337,6 @@ const RE_YMD = /^(\d{4})-(\d{2})-(\d{2})$/;
 const RE_ISO_DT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const RE_SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
 
-/**
- * Strict YYYY-MM-DD calendar date validation (rejects whitespace, 2026-02-30, etc.).
- */
 export function isValidYmdDate(str) {
   if (typeof str !== "string") return false;
   const m = RE_YMD.exec(str);
@@ -164,9 +353,6 @@ export function isValidYmdDate(str) {
   );
 }
 
-/**
- * Strict ISO-8601 date-time validation (rejects empty/whitespace/malformed dates).
- */
 export function isValidIsoDateTime(str) {
   if (typeof str !== "string") return false;
   if (!RE_ISO_DT.test(str)) return false;
@@ -190,9 +376,6 @@ export function isValidSemver(str) {
   return typeof str === "string" && RE_SEMVER.test(str);
 }
 
-/**
- * Exact milliseconds remaining until next KST 00:00:00.000.
- */
 export function msUntilNextKstMidnight(now = new Date()) {
   const dayMs = 24 * 60 * 60 * 1000;
   const kstMs = now.getTime() + 9 * 60 * 60 * 1000;
@@ -200,9 +383,6 @@ export function msUntilNextKstMidnight(now = new Date()) {
   return dayMs - elapsed;
 }
 
-/**
- * Returns current date in KST (UTC+9) as "YYYY-MM-DD".
- */
 export function getKstDateString(date = new Date()) {
   const kstMs = date.getTime() + 9 * 60 * 60 * 1000;
   const d = new Date(kstMs);

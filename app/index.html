@@ -2,8 +2,12 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#F7F5F0" id="meta-theme-color" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <title>합격노트 (StudyNote)</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
@@ -28,22 +32,21 @@
           </button>
           <h1 id="header-title" class="header-title hidden">합격노트</h1>
           <button id="btn-header-jump" class="jump-trigger hidden" type="button" aria-label="문항 빠른 이동">
-            <span id="header-jump-text">1 / 10</span>
+            <span id="header-jump-text">1 / 50</span>
             <svg class="ico ico-xs" viewBox="0 0 24 24" aria-hidden="true"><use href="./icons/sprite.svg#icon-chevron-down"/></svg>
           </button>
         </div>
         <div class="top-bar-right">
           <div id="quiz-top-actions" class="quiz-top-actions hidden">
-            <span id="quiz-timer-pill" class="timer-pill hidden">00:00</span>
             <button id="btn-mock-submit-top" class="btn btn-primary btn-xs hidden" type="button">제출</button>
+            <button id="btn-top-bookmark" class="icon-btn-ghost" type="button" aria-label="문제 북마크" title="북마크">
+              <svg id="top-bookmark-ico" class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-star"/></svg>
+            </button>
             <button id="btn-top-report" class="icon-btn-ghost" type="button" aria-label="오류 신고" title="오류 신고">
               <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-flag"/></svg>
             </button>
           </div>
           <div id="global-top-actions" class="global-top-actions">
-            <button id="btn-open-settings" class="icon-btn-ghost" type="button" aria-label="팩 관리" title="팩 관리">
-              <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-package"/></svg>
-            </button>
             <button id="btn-open-search" class="icon-btn-ghost" type="button" aria-label="검색" title="검색">
               <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-search"/></svg>
             </button>
@@ -61,11 +64,11 @@
     <!-- Main Scrollable Content -->
     <main id="main-content" class="main-content" aria-live="polite"></main>
 
-    <!-- Fixed Bottom Quiz Control Dock (Positioned Directly Above Bottom 4-Tab Nav) -->
+    <!-- Fixed Bottom Quiz Control Dock (Positioned Directly Above Bottom 5-Tab Nav) -->
     <div id="quiz-bottom-bar" class="quiz-control-dock hidden" role="toolbar" aria-label="문제 풀이 조작"></div>
 
-    <!-- Bottom Fixed 4-Tab Navigation (홈 · 개념 · 퀴즈 · 암기요약) -->
-    <nav id="bottom-nav" class="bottom-nav cols-4" aria-label="주요 메뉴">
+    <!-- Bottom Fixed 5-Tab Navigation (홈 · 개념 · 퀴즈 · 암기요약 · 설정) -->
+    <nav id="bottom-nav" class="bottom-nav cols-5" aria-label="주요 메뉴">
       <button class="nav-btn active" data-tab="home" type="button">
         <span class="nav-icon" aria-hidden="true">
           <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-home"/></svg>
@@ -90,13 +93,19 @@
         </span>
         <span class="nav-label">암기요약</span>
       </button>
+      <button class="nav-btn" data-tab="settings" type="button">
+        <span class="nav-icon" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><use href="./icons/sprite.svg#icon-settings"/></svg>
+        </span>
+        <span class="nav-label">설정</span>
+      </button>
     </nav>
   </div>
 
   <!-- Hidden Local ZIP Picker (100% Client-Side, Never Uploaded) -->
   <input id="global-zip-input" type="file" accept=".zip,.studynote.zip" class="hidden" />
 
-  <!-- Offline Printable A4 PDF Sheet (암기요약) -->
+  <!-- Offline Printable A4 PDF Sheet (암기요약 전용) -->
   <div id="print-sheet" class="print-sheet" aria-hidden="true"></div>
 
   <!-- Certification Switcher Bottom Sheet -->
@@ -130,7 +139,7 @@
     </div>
   </div>
 
-  <!-- Jump Picker Modal (Quiz 7/20 ▾) -->
+  <!-- Jump Picker Modal (Quiz 7/50 ▾) -->
   <div id="jump-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="빠른 이동">
     <div class="modal-backdrop" data-close-modal="jump-modal"></div>
     <div class="modal-card">
@@ -145,25 +154,26 @@
   <!-- Toast Banner -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <!-- Fullscreen Zoom Viewer Modal (100% / 150% / 200% + Scroll Pan) -->
+  <!-- Fullscreen Interactive Zoom Viewer (Pinch / Drag / Double-Tap / Fit / 100%-200% + Vector SVG) -->
   <div id="image-modal" class="modal modal-fullscreen hidden" role="dialog" aria-modal="true" aria-label="자료 확대 보기">
     <div class="modal-backdrop" data-close-modal="image-modal"></div>
     <div class="modal-card modal-fullscreen-card">
-      <div class="modal-header">
-        <span id="image-modal-caption" class="modal-title">자료 확대</span>
+      <div class="modal-header zoom-header">
+        <span id="image-modal-caption" class="modal-title zoom-title-ellipsis">자료 확대</span>
         <div class="zoom-controls" role="group" aria-label="확대 배율">
-          <button class="zoom-btn active" type="button" data-zoom-scale="100">100%</button>
+          <button class="zoom-btn active" type="button" data-zoom-scale="100">맞춤</button>
           <button class="zoom-btn" type="button" data-zoom-scale="150">150%</button>
           <button class="zoom-btn" type="button" data-zoom-scale="200">200%</button>
         </div>
         <button class="icon-btn-ghost" type="button" data-close-modal="image-modal" aria-label="닫기">✕</button>
       </div>
       <div id="image-zoom-stage" class="modal-zoom-stage">
-        <div id="image-zoom-inner" class="modal-zoom-inner" style="width:100%;">
-          <img id="image-modal-img" src="" alt="" />
+        <div id="image-zoom-inner" class="modal-zoom-inner">
+          <img id="image-modal-img" src="" alt="" draggable="false" />
           <div id="image-modal-svg" class="modal-svg-wrap hidden"></div>
         </div>
       </div>
+      <div class="zoom-hint-bar">두 손가락 확대·축소 · 드래그 이동 · 더블 탭 확대/복귀</div>
       <p id="image-modal-alt" class="diagram-alt modal-zoom-alt hidden"></p>
     </div>
   </div>
@@ -251,7 +261,7 @@
         <input id="past-memory-tip" class="text-input" type="text" placeholder="예: 핵심 키워드 요약" />
 
         <label class="field-label" for="past-concept-ids">연결 개념 ID (선택, 쉼표 구분)</label>
-        <input id="past-concept-ids" class="text-input" type="text" placeholder="예: KH-CONCEPT-GWANGJONG" />
+        <input id="past-concept-ids" class="text-input" type="text" placeholder="예: KH-P01-C01-S01" />
 
         <div class="past-confirm-box">
           <div class="past-confirm-title">검증 및 권리 확인 (모두 체크 시에만 출제 승인)</div>
@@ -303,18 +313,52 @@
     </div>
   </div>
 
+  <!-- Active Session Conflict Confirm Modal (REQ §150 #3) -->
+  <div id="session-conflict-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="진행 중인 퀴즈 확인">
+    <div class="modal-backdrop" data-close-modal="session-conflict-modal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <span class="modal-title">진행 중인 퀴즈가 있습니다</span>
+        <button class="icon-btn-ghost" type="button" data-close-modal="session-conflict-modal" aria-label="닫기">✕</button>
+      </div>
+      <div id="session-conflict-body" class="modal-body"></div>
+      <div class="modal-actions modal-footer-pad" style="flex-direction:column;gap:8px;">
+        <button type="button" id="btn-conflict-resume" class="btn btn-primary btn-block">기존 퀴즈 이어서 풀기</button>
+        <button type="button" id="btn-conflict-replace" class="btn btn-secondary btn-block">새 퀴즈 시작 (기존 진행 교체)</button>
+        <button type="button" class="btn btn-secondary btn-block" data-close-modal="session-conflict-modal">취소</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Instant Quiz Ungraded / Blocked Exit Confirm Modal (REQ §152 #2, §174 #1) -->
+  <div id="quiz-finish-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="퀴즈 종료 확인">
+    <div class="modal-backdrop" data-close-modal="quiz-finish-modal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <span id="quiz-finish-modal-title" class="modal-title">미채점 문항이 남아 있습니다</span>
+        <button class="icon-btn-ghost" type="button" data-close-modal="quiz-finish-modal" aria-label="닫기">✕</button>
+      </div>
+      <div id="quiz-finish-body" class="modal-body"></div>
+      <div class="modal-actions modal-footer-pad" style="flex-direction:column;gap:8px;">
+        <button type="button" id="btn-finish-goto-ungraded" class="btn btn-primary btn-block">미채점 문항으로 이동</button>
+        <button type="button" id="btn-finish-force-end" class="btn btn-secondary btn-block">미채점 남기고 퀴즈 종료</button>
+        <button type="button" class="btn btn-secondary btn-block" data-close-modal="quiz-finish-modal">취소</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Backup Restore Confirm Modal -->
-  <div id="restore-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="백업 복구 확인">
+  <div id="restore-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="백업 복원 확인">
     <div class="modal-backdrop" data-close-modal="restore-modal"></div>
     <div class="modal-card">
       <div class="modal-header">
-        <span class="modal-title">백업 복구 전 무결성 확인</span>
+        <span class="modal-title">백업 복원 전 무결성 확인</span>
         <button class="icon-btn-ghost" type="button" data-close-modal="restore-modal" aria-label="닫기">✕</button>
       </div>
       <div id="restore-modal-body" class="modal-body"></div>
       <div class="modal-actions modal-footer-pad">
         <button type="button" class="btn btn-secondary" data-close-modal="restore-modal">취소</button>
-        <button type="button" id="btn-confirm-restore" class="btn btn-primary">검증 완료 · 복구 실행</button>
+        <button type="button" id="btn-confirm-restore" class="btn btn-primary">복원 실행</button>
       </div>
     </div>
   </div>

@@ -3,17 +3,31 @@ import {
   DB_VERSION,
   EXAM_LABELS,
   EXAM_PAST_CONFIG,
+  KH_MOCK_EXAM_CONFIG,
   PACK_TYPE_LABELS,
   addDaysKst,
   compareSemver,
   createSessionId,
+  getActivePackIdsForExam,
+  getCanonicalPartMeta,
   getKstDateString,
   getKstIsoNow,
   isValidSemver,
   makeMediaKey,
   makePassageKey,
 } from "./constants.js";
-import { checkQuestionEligibility, isRevisionReported } from "./guard.js";
+import { evaluateQuestionEligibility, isPersonalStandardZipPack } from "./guard.js";
+import { assessActiveSessionRestore, validateBackupStructureSync } from "./backup.js";
+import {
+  evaluateMockSessionTxState,
+  evaluateSessionMutationTxState,
+  evaluateSessionStartTxState,
+  gradeRealisticMockExam,
+  isValidAnswerTokenForQuestion,
+  isValidFiveChoiceMcq,
+  validateMockPointMap,
+} from "./mock_exam.js";
+import { normalizeAndValidateImportManifest } from "./pack_parser.js";
 import { findPastExamDuplicate, getUserPastPackId } from "./past_exam.js";
 
 let dbPromise = null;
@@ -192,7 +206,7 @@ export async function loadSnapshot() {
   const tombstoneKeys = new Set(tombstones.map((t) => `${t.question_id}::${t.revision}`));
   const mediaKeys = new Set(mediaRows.map((m) => m.asset_key));
 
-  // Pack-scoped passage map (MVP_CODE_AUDIT Major #6)
+  // Pack-scoped passage map (MVP_CODE_AUDIT Major #6) + canonicalized unit map
   const passageMap = new Map();
   const unitMap = new Map();
   for (const pack of packs) {
@@ -200,7 +214,13 @@ export async function loadSnapshot() {
       passageMap.set(makePassageKey(pack.pack_id, p.passage_id), p);
     }
     for (const u of pack.units || []) {
-      unitMap.set(u.unit_id, u);
+      const canon = getCanonicalPartMeta(u.exam_id || pack.cert_id || pack.exam_ids?.[0], u.unit_id, u.title, u.order);
+      unitMap.set(canon.unit_id, {
+        ...u,
+        unit_id: canon.unit_id,
+        title: canon.title,
+        order: canon.order,
+      });
     }
   }
 
@@ -360,13 +380,17 @@ export async function importPackAtomic(parsedPack) {
     tombstonesPayload,
     mediaEntries = [],
     expectedPackType = null,
+    detectedFormat = "studynote_zip",
   } = parsedPack;
   if (!tombstonesPayload || !Number.isInteger(tombstonesPayload.tombstone_generation) || !Array.isArray(tombstonesPayload.tombstones)) {
     throw new Error("중지 목록(tombstones.json)이 누락되었거나 형식이 손상되었습니다.");
   }
 
+  // Lock authoritative format & reject conflicting declared pack_format BEFORE touching DB (Codex §154 #4)
+  const preLockedManifest = normalizeAndValidateImportManifest(manifest, detectedFormat);
+
   const resolvedPackType = validatePackTypeAndContents({
-    manifest,
+    manifest: preLockedManifest,
     questions,
     concepts,
     expectedPackType,
@@ -384,27 +408,29 @@ export async function importPackAtomic(parsedPack) {
     const tombStore = tx.objectStore("tombstones");
     const setStore = tx.objectStore("settings");
 
-    // 1. Strict SemVer validation & pack version downgrade guard (Critical #2)
-    if (!isValidSemver(manifest.pack_version) || !isValidSemver(manifest.min_app_version)) {
+    // 1. Strict SemVer validation, format/trust downgrade guard & pack version downgrade guard
+    if (!isValidSemver(preLockedManifest.pack_version) || !isValidSemver(preLockedManifest.min_app_version)) {
       throw new Error(
-        `비정상 SemVer 형식 거부: pack_version='${manifest.pack_version}', min_app_version='${manifest.min_app_version}' (형식: x.y.z)`
+        `비정상 SemVer 형식 거부: pack_version='${preLockedManifest.pack_version}', min_app_version='${preLockedManifest.min_app_version}' (형식: x.y.z)`
       );
     }
-    const existingPack = await reqToPromise(packStore.get(manifest.pack_id));
+    const existingPack = await reqToPromise(packStore.get(preLockedManifest.pack_id));
+    const lockedManifest = normalizeAndValidateImportManifest(preLockedManifest, detectedFormat, existingPack);
+
     if (existingPack) {
-      if (manifest.pack_format !== "standard_cert_zip") {
+      if (!isPersonalStandardZipPack(lockedManifest)) {
         validatePackTypeAndContents({
-          manifest,
+          manifest: lockedManifest,
           questions,
           concepts,
           expectedPackType,
           existingPack,
         });
       }
-      const cmp = compareSemver(manifest.pack_version, existingPack.pack_version);
+      const cmp = compareSemver(lockedManifest.pack_version, existingPack.pack_version);
       if (cmp === null || cmp < 0) {
         throw new Error(
-          `구버전 또는 비정상 버전 문제팩 거부: 현재 '${existingPack.pack_version}', 가져온 파일 '${manifest.pack_version}'`
+          `구버전 또는 비정상 버전 문제팩 거부: 현재 '${existingPack.pack_version}', 가져온 파일 '${lockedManifest.pack_version}'`
         );
       }
     }
@@ -501,56 +527,58 @@ export async function importPackAtomic(parsedPack) {
     });
 
     // 5. Replace questions & concepts belonging ONLY to this pack_id (NEVER touches study_progress or study_logs)
-    const existingQuestions = await reqToPromise(qStore.index("by_pack").getAll(manifest.pack_id));
+    const existingQuestions = await reqToPromise(qStore.index("by_pack").getAll(lockedManifest.pack_id));
     for (const oldQ of existingQuestions) {
       qStore.delete(oldQ.id);
     }
     for (const q of questions) {
       qStore.put({
         ...q,
-        _pack_id: manifest.pack_id,
-        _pack_version: manifest.pack_version,
+        _pack_id: lockedManifest.pack_id,
+        _pack_version: lockedManifest.pack_version,
+        _pack_format: lockedManifest.pack_format,
       });
     }
 
-    const existingConcepts = await reqToPromise(cStore.index("by_pack").getAll(manifest.pack_id));
+    const existingConcepts = await reqToPromise(cStore.index("by_pack").getAll(lockedManifest.pack_id));
     for (const oldC of existingConcepts) {
       cStore.delete(oldC.concept_id);
     }
     for (const c of concepts) {
       cStore.put({
         ...c,
-        _pack_id: manifest.pack_id,
-        _pack_version: manifest.pack_version,
+        _pack_id: lockedManifest.pack_id,
+        _pack_version: lockedManifest.pack_version,
+        _pack_format: lockedManifest.pack_format,
       });
     }
 
     // 6. Clear old media for this pack_id before writing version-scoped media (Major #6)
     const allMedia = await reqToPromise(mediaStore.getAll());
     for (const oldM of allMedia) {
-      if (oldM.pack_id === manifest.pack_id) {
+      if (oldM.pack_id === lockedManifest.pack_id) {
         mediaStore.delete(oldM.asset_key);
       }
     }
     for (const m of mediaEntries) {
       mediaStore.put({
-        asset_key: makeMediaKey(manifest.pack_id, manifest.pack_version, m.path),
-        pack_id: manifest.pack_id,
-        pack_version: manifest.pack_version,
+        asset_key: makeMediaKey(lockedManifest.pack_id, lockedManifest.pack_version, m.path),
+        pack_id: lockedManifest.pack_id,
+        pack_version: lockedManifest.pack_version,
         path: m.path,
         mime_type: m.mime_type,
         blob: m.blob,
       });
     }
 
-    // 7. Save pack metadata using ONLY manifest-declared standard_versions_by_exam (no question fallback)
+    // 7. Save pack metadata using ONLY authoritative lockedManifest & manifest-declared standards (Codex §154 #4)
     const stdByExam =
-      manifest.standard_versions_by_exam && typeof manifest.standard_versions_by_exam === "object"
-        ? { ...manifest.standard_versions_by_exam }
+      lockedManifest.standard_versions_by_exam && typeof lockedManifest.standard_versions_by_exam === "object"
+        ? { ...lockedManifest.standard_versions_by_exam }
         : {};
 
     packStore.put({
-      ...manifest,
+      ...lockedManifest,
       pack_type: resolvedPackType,
       concept_count: concepts.length,
       exam_ids: packExams,
@@ -562,9 +590,10 @@ export async function importPackAtomic(parsedPack) {
 
     await txDone(tx);
     return {
-      pack_id: manifest.pack_id,
-      pack_version: manifest.pack_version,
+      pack_id: lockedManifest.pack_id,
+      pack_version: lockedManifest.pack_version,
       pack_type: resolvedPackType,
+      pack_format: lockedManifest.pack_format,
       question_count: questions.length,
       concept_count: concepts.length,
       tombstone_generation: nextGlobalGen,
@@ -804,8 +833,156 @@ export async function saveUserPastQuestionAtomic(question) {
  * - Re-runs full 9-gate Hard Guard (including targetStandardVersion) inside the same transaction
  * - Explicit tx.abort() on any error
  */
+/**
+ * Multi-tab safe atomic active_session creation / confirmed replacement (Codex §156 #2).
+ * Verifies inside the SAME readwrite transaction that either no unfinished session was concurrently
+ * created (when expectedExistingSessionId is null) OR the session being replaced still has the exact
+ * (session_id, normalized session_version) captured when the confirmation modal opened.
+ */
+export async function startActiveSessionAtomic({
+  nextSession,
+  expectedExistingSessionId = null,
+  expectedExistingSessionVersion = null,
+}) {
+  const db = await openDB();
+  const nowIso = getKstIsoNow();
+  const tx = db.transaction("settings", "readwrite");
+  try {
+    const setStore = tx.objectStore("settings");
+    const activeRow = await reqToPromise(setStore.get("active_session"));
+    const storedSession = activeRow?.value || null;
+    const txState = evaluateSessionStartTxState({
+      storedSession,
+      expectedExistingSessionId,
+      expectedExistingSessionVersion,
+    });
+
+    if (txState.action === "conflict") {
+      safeAbort(tx);
+      return {
+        status: "conflict",
+        code: txState.code,
+        reason: txState.reason,
+        session: txState.session,
+      };
+    }
+
+    const committed = {
+      ...nextSession,
+      session_version: txState.nextVersion,
+      draft_choice: null,
+    };
+    setStore.put({ key: "active_session", value: committed, updated_at: nowIso });
+    await txDone(tx);
+    return { status: "saved", session: committed };
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+/**
+ * Multi-tab safe atomic active_session update (Codex §154 #3).
+ * Checks stored session_id, mock_submitted, and session_version inside the SAME readwrite transaction
+ * BEFORE incrementing session_version, preventing stale tabs from overwriting newer/submitted sessions.
+ */
+export async function saveActiveSessionAtomic({
+  expectedSessionId,
+  expectedSessionVersion = null,
+  nextSession,
+  allowOverwriteSubmitted = false,
+}) {
+  const db = await openDB();
+  const nowIso = getKstIsoNow();
+  const tx = db.transaction("settings", "readwrite");
+  try {
+    const setStore = tx.objectStore("settings");
+    const activeRow = await reqToPromise(setStore.get("active_session"));
+    const storedSession = activeRow?.value || null;
+    const txState = evaluateSessionMutationTxState({
+      storedSession,
+      expectedSessionId,
+      expectedSessionVersion,
+      allowOverwriteSubmitted,
+      mutationType: "update",
+    });
+
+    if (txState.action === "conflict") {
+      safeAbort(tx);
+      return {
+        status: "conflict",
+        code: txState.code,
+        reason: txState.reason,
+        session: txState.session,
+      };
+    }
+
+    const committed = {
+      ...nextSession,
+      session_id: expectedSessionId,
+      session_version: txState.nextVersion,
+      draft_choice: null,
+    };
+    setStore.put({ key: "active_session", value: committed, updated_at: nowIso });
+    await txDone(tx);
+    return { status: "saved", session: committed };
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+/**
+ * Multi-tab safe atomic active_session clear (Codex §154 #3).
+ * Verifies session_id & session_version inside the SAME transaction before deleting active_session
+ * so an older tab can NEVER delete a newer session started in another tab.
+ */
+export async function clearActiveSessionAtomic({
+  expectedSessionId,
+  expectedSessionVersion = null,
+}) {
+  const db = await openDB();
+  const nowIso = getKstIsoNow();
+  const tx = db.transaction("settings", "readwrite");
+  try {
+    const setStore = tx.objectStore("settings");
+    const activeRow = await reqToPromise(setStore.get("active_session"));
+    const storedSession = activeRow?.value || null;
+    const txState = evaluateSessionMutationTxState({
+      storedSession,
+      expectedSessionId,
+      expectedSessionVersion,
+      allowOverwriteSubmitted: true,
+      mutationType: "clear",
+    });
+
+    if (txState.action === "conflict") {
+      safeAbort(tx);
+      return {
+        status: "conflict",
+        code: txState.code,
+        reason: txState.reason,
+        session: txState.session,
+      };
+    }
+
+    if (txState.action === "noop") {
+      safeAbort(tx);
+      return { status: "cleared", session: null };
+    }
+
+    setStore.put({ key: "active_session", value: null, updated_at: nowIso });
+    await txDone(tx);
+    return { status: "cleared", session: null };
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
 export async function recordSubmissionAtomic({
   sessionId,
+  expectedSessionVersion = null,
   itemIndex,
   questionId,
   expectedRevision,
@@ -839,8 +1016,8 @@ export async function recordSubmissionAtomic({
       return { status: "duplicate", log: existingLog };
     }
 
-    // 2. Load live records inside the same transaction
-    const [question, existingProgress, allTombs, metaRow, backupRow, allPacks, allMedia, stdRow] =
+    // 2. Load live records + active_session inside the same transaction
+    const [question, existingProgress, allTombs, metaRow, backupRow, allPacks, allMedia, stdRow, activeRow] =
       await Promise.all([
         reqToPromise(qStore.get(questionId)),
         reqToPromise(progStore.get(questionId)),
@@ -850,7 +1027,30 @@ export async function recordSubmissionAtomic({
         reqToPromise(packStore.getAll()),
         reqToPromise(mediaStore.getAll()),
         reqToPromise(setStore.get("target_standards_by_exam")),
+        reqToPromise(setStore.get("active_session")),
       ]);
+
+    // 2b. Multi-tab session conflict guard BEFORE any writes (Codex §154 #3)
+    let nextSessionVersion = null;
+    if (activeSessionUpdate) {
+      const txState = evaluateSessionMutationTxState({
+        storedSession: activeRow?.value || null,
+        expectedSessionId: sessionId,
+        expectedSessionVersion,
+        allowOverwriteSubmitted: false,
+        mutationType: "instant_submit",
+      });
+      if (txState.action === "conflict") {
+        safeAbort(tx);
+        return {
+          status: "conflict",
+          code: txState.code,
+          reason: txState.reason,
+          session: txState.session,
+        };
+      }
+      nextSessionVersion = txState.nextVersion;
+    }
 
     if (!question) {
       return {
@@ -897,34 +1097,15 @@ export async function recordSubmissionAtomic({
       target_standards_by_exam: stdRow?.value,
     });
     const packObj = allPacks.find((p) => p.pack_id === question._pack_id);
-    const isPersonalCertZip =
-      packObj?.pack_format === "standard_cert_zip" || question._pack_format === "standard_cert_zip";
-
-    let guard;
-    if (isPersonalCertZip) {
-      const tombKey = `${question.id}::${question.revision}`;
-      if (tombstoneKeys.has(tombKey)) {
-        guard = { eligible: false, code: "TOMBSTONED", reason: "사용 중지(회수)된 문항 판입니다." };
-      } else if (isRevisionReported(existingProgress || null, question.revision)) {
-        guard = {
-          eligible: false,
-          code: "LOCAL_REPORTED",
-          reason: `이 판(rev.${question.revision})은 오류 신고되어 현재 기기에서 숨김 처리되었습니다.`,
-        };
-      } else {
-        guard = { eligible: true, code: "OK", reason: "개인 ZIP 출제 가능" };
-      }
-    } else {
-      guard = checkQuestionEligibility(question, {
-        tombstoneKeys,
-        progress: existingProgress || null,
-        passageMap,
-        mediaKeys,
-        todayKst,
-        tombstoneMeta,
-        targetStandardsByExam,
-      });
-    }
+    const guard = evaluateQuestionEligibility(question, packObj, {
+      tombstoneKeys,
+      progress: existingProgress || null,
+      passageMap,
+      mediaKeys,
+      todayKst,
+      tombstoneMeta,
+      targetStandardsByExam,
+    });
 
     if (!guard.eligible) {
       return { status: "blocked", guard };
@@ -966,12 +1147,21 @@ export async function recordSubmissionAtomic({
     let unresolved = prev.unresolved;
     let reviewLevel = prev.review_level || 0;
     let nextReviewDate = prev.next_review_date;
+    let wrongNoteActive = Boolean(prev.wrong_note_active || prev.wrong_count > 0 || prev.unresolved);
+    let wrongNoteDismissed = Boolean(prev.wrong_note_dismissed);
+    let lastWrongChoiceId = prev.last_wrong_choice_id ?? null;
+    let lastWrongAt = prev.last_wrong_at ?? null;
 
     if (authoritativeResult === "wrong" || authoritativeResult === "partial") {
       unresolved = true;
       reviewLevel = 0;
       nextReviewDate = addDaysKst(todayKst, 1);
+      wrongNoteActive = true;
+      wrongNoteDismissed = false;
+      lastWrongChoiceId = selectedChoiceId;
+      lastWrongAt = nowIso;
     } else if (authoritativeResult === "correct") {
+      // Do NOT auto-graduate or remove existing Wrong Note items when answered right later (REQ §14)
       if (
         prev.next_review_date &&
         todayKst >= prev.next_review_date &&
@@ -1002,6 +1192,11 @@ export async function recordSubmissionAtomic({
       wrong_count: prev.wrong_count + (authoritativeResult === "wrong" ? 1 : 0),
       partial_count: (prev.partial_count || 0) + (authoritativeResult === "partial" ? 1 : 0),
       unresolved,
+      wrong_note_active: wrongNoteActive,
+      wrong_note_dismissed: wrongNoteDismissed,
+      last_selected_choice_id: selectedChoiceId,
+      last_wrong_choice_id: lastWrongChoiceId,
+      last_wrong_at: lastWrongAt,
       review_level: reviewLevel,
       next_review_date: nextReviewDate,
       last_result: authoritativeResult,
@@ -1033,6 +1228,9 @@ export async function recordSubmissionAtomic({
     if (activeSessionUpdate && activeSessionUpdate.results) {
       savedSession = {
         ...activeSessionUpdate,
+        session_id: sessionId,
+        session_version: nextSessionVersion ?? Number(activeSessionUpdate.session_version || 1) + 1,
+        draft_choice: null,
         results: {
           ...activeSessionUpdate.results,
           [itemIndex]: {
@@ -1098,13 +1296,65 @@ export async function toggleFavoriteAtomic(question) {
   }
 }
 
+/**
+ * Independent Question Bookmark toggle (never mutates pinned_summary or wrong notes).
+ */
+export async function toggleQuestionBookmarkAtomic(question) {
+  const db = await openDB();
+  const tx = db.transaction("study_progress", "readwrite");
+  try {
+    const store = tx.objectStore("study_progress");
+    const prev = await reqToPromise(store.get(question.id));
+    const currentBookmarked =
+      typeof prev?.bookmarked === "boolean"
+        ? prev.bookmarked
+        : Boolean(prev?.favorite === true && prev?.pinned_summary !== true);
+    const nextBookmarked = !currentBookmarked;
+    const updated = {
+      question_id: question.id,
+      exam_id: question.exam_id,
+      unit_id: question.unit_id,
+      attempts: 0,
+      correct_count: 0,
+      wrong_count: 0,
+      partial_count: 0,
+      unresolved: false,
+      review_level: 0,
+      next_review_date: null,
+      last_result: null,
+      last_studied_date: null,
+      favorite: false,
+      pinned_summary: false,
+      reports_by_revision: {},
+      last_revision: question.revision || 1,
+      ...(prev || {}),
+      bookmarked: nextBookmarked,
+      bookmarked_at: nextBookmarked ? getKstIsoNow() : prev?.bookmarked_at || null,
+    };
+    store.put(updated);
+    await txDone(tx);
+    return nextBookmarked;
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+/**
+ * Independent Manual Memorization Summary toggle for questions.
+ * Never alters bookmarked state or wrong notes (REQ §16, §18).
+ */
 export async function toggleQuestionSummaryPinAtomic(question) {
   const db = await openDB();
   const tx = db.transaction("study_progress", "readwrite");
   try {
     const store = tx.objectStore("study_progress");
     const prev = await reqToPromise(store.get(question.id));
-    const nextPinned = !(prev && (prev.pinned_summary || prev.favorite));
+    const nextPinned = !(prev && prev.pinned_summary === true);
+    const preservedBookmarked =
+      typeof prev?.bookmarked === "boolean"
+        ? prev.bookmarked
+        : Boolean(prev?.favorite === true && prev?.pinned_summary !== true);
     const updated = {
       question_id: question.id,
       exam_id: question.exam_id,
@@ -1121,7 +1371,7 @@ export async function toggleQuestionSummaryPinAtomic(question) {
       reports_by_revision: {},
       last_revision: question.revision || 1,
       ...(prev || {}),
-      favorite: nextPinned,
+      bookmarked: preservedBookmarked,
       pinned_summary: nextPinned,
       pinned_updated_at: getKstIsoNow(),
     };
@@ -1135,76 +1385,319 @@ export async function toggleQuestionSummaryPinAtomic(question) {
 }
 
 /**
- * Atomically grades and records an entire Mock Exam session in bulk.
- * Wrong/unanswered items are automatically added to Leitner wrong-note review.
+ * Removes an item from the Wrong Note list at explicit user request
+ * while strictly preserving all historical attempts, study_logs, bookmarks, and memorization summary pins.
+ */
+export async function dismissWrongNoteAtomic(questionId) {
+  const db = await openDB();
+  const tx = db.transaction("study_progress", "readwrite");
+  try {
+    const store = tx.objectStore("study_progress");
+    const prev = await reqToPromise(store.get(questionId));
+    if (!prev) {
+      await txDone(tx);
+      return false;
+    }
+    store.put({
+      ...prev,
+      wrong_note_active: false,
+      wrong_note_dismissed: true,
+      unresolved: false,
+      wrong_note_dismissed_at: getKstIsoNow(),
+    });
+    await txDone(tx);
+    return true;
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+/**
+ * Resets ONLY learning history (study_progress, study_logs, active_session, concept_state)
+ * after explicit user confirmation, keeping all installed packs and tombstones intact.
+ */
+export async function resetLearningDataAtomic() {
+  const db = await openDB();
+  const nowIso = getKstIsoNow();
+  const tx = db.transaction(["study_progress", "study_logs", "settings"], "readwrite");
+  try {
+    tx.objectStore("study_progress").clear();
+    tx.objectStore("study_logs").clear();
+    const setStore = tx.objectStore("settings");
+    setStore.put({ key: "active_session", value: null, updated_at: nowIso });
+    setStore.put({
+      key: "concept_state",
+      value: { viewMode: "summary", lastConceptId: null, lastExamId: null, lastScrollY: 0, notes: {} },
+      updated_at: nowIso,
+    });
+    await txDone(tx);
+    return true;
+  } catch (err) {
+    safeAbort(tx);
+    throw err;
+  }
+}
+
+/**
+ * Atomically validates and grades an entire Mock Exam session in bulk (Codex §150 #1).
+ * - NEVER skips or compresses missing questions (preserves exact index alignment with mockAnswers).
+ * - Re-verifies EVERY question inside the same transaction BEFORE writing any record:
+ *   existence, revision match, active pack scope, full eligibility guard, and valid points (100pt/50Q for KH).
+ * - On ANY violation, explicitly aborts transaction so zero partial writes occur and answers remain intact.
  */
 export async function recordMockSubmissionBulkAtomic({
   sessionId,
+  expectedSessionVersion = null,
   questionIds,
   questionRevisions = {},
+  pointMap = {},
+  examId = "kh-advanced",
   mockAnswers = {},
   activeSessionUpdate = null,
 }) {
+  if (!Array.isArray(questionIds) || questionIds.length === 0) {
+    return { status: "blocked", code: "EMPTY_SESSION", reason: "제출할 문항 목록이 비어 있습니다." };
+  }
+  if (new Set(questionIds).size !== questionIds.length) {
+    return { status: "blocked", code: "DUPLICATE_SESSION_QUESTION", reason: "세션에 중복 문항 ID가 포함되어 채점을 중단했습니다." };
+  }
+  if (examId === "kh-advanced" && questionIds.length !== KH_MOCK_EXAM_CONFIG.totalQuestions) {
+    return {
+      status: "blocked",
+      code: "INVALID_MOCK_COUNT",
+      reason: `실전 모의고사는 정확히 ${KH_MOCK_EXAM_CONFIG.totalQuestions}문항이어야 채점할 수 있습니다 (현재 ${questionIds.length}문항).`,
+    };
+  }
+  if (!mockAnswers || typeof mockAnswers !== "object" || Array.isArray(mockAnswers)) {
+    return { status: "blocked", code: "INVALID_ANSWERS_MAP", reason: "제출 답안 형식이 올바르지 않습니다." };
+  }
+  for (const k of Object.keys(mockAnswers)) {
+    if (!/^\d+$/.test(k) || Number(k) < 0 || Number(k) >= questionIds.length) {
+      return {
+        status: "blocked",
+        code: "INVALID_ANSWER_INDEX",
+        reason: `답안 인덱스('${k}')가 문항 범위를 벗어나 채점을 중단했습니다.`,
+      };
+    }
+  }
+
+  const ptValidation = validateMockPointMap(questionIds, pointMap, examId);
+  if (!ptValidation.ok) {
+    return {
+      status: "blocked",
+      code: ptValidation.code,
+      reason: `${ptValidation.reason} 채점을 중단하고 답안을 보존했습니다.`,
+    };
+  }
+
   const db = await openDB();
   const todayKst = getKstDateString();
   const nowIso = getKstIsoNow();
 
   const tx = db.transaction(
-    ["packs", "questions", "study_progress", "study_logs", "settings"],
+    ["packs", "questions", "media", "tombstones", "study_progress", "study_logs", "settings"],
     "readwrite"
   );
 
   try {
+    const packStore = tx.objectStore("packs");
     const qStore = tx.objectStore("questions");
+    const mediaStore = tx.objectStore("media");
+    const tombStore = tx.objectStore("tombstones");
     const progStore = tx.objectStore("study_progress");
     const logStore = tx.objectStore("study_logs");
     const setStore = tx.objectStore("settings");
 
-    const backupRow = await reqToPromise(setStore.get("backup_meta"));
-    let addedLogs = 0;
-    const bulkResults = {};
-    let correctCount = 0;
-    let wrongCount = 0;
-    let unansweredCount = 0;
+    const [allPacks, allMedia, allTombs, metaRow, stdRow, backupRow, activeRow] = await Promise.all([
+      reqToPromise(packStore.getAll()),
+      reqToPromise(mediaStore.getAll()),
+      reqToPromise(tombStore.getAll()),
+      reqToPromise(setStore.get("tombstone_meta")),
+      reqToPromise(setStore.get("target_standards_by_exam")),
+      reqToPromise(setStore.get("backup_meta")),
+      reqToPromise(setStore.get("active_session")),
+    ]);
+
+    // Phase 0: Same-transaction session ID, submission state, version & idempotency check (Codex §152 #4)
+    const existingLogRows = await Promise.all(
+      questionIds.map((_, idx) => reqToPromise(logStore.get(`${sessionId}::${idx}`)))
+    );
+    const existingLogs = existingLogRows.filter(Boolean);
+    const storedSession = activeRow?.value || null;
+    const txState = evaluateMockSessionTxState({
+      storedSession,
+      incomingSessionId: sessionId,
+      incomingSessionVersion: expectedSessionVersion,
+      existingLogs,
+    });
+
+    if (txState.action === "conflict") {
+      safeAbort(tx);
+      return {
+        status: "conflict",
+        code: txState.code,
+        reason: txState.reason,
+        session: txState.session,
+      };
+    }
+
+    if (txState.action === "duplicate") {
+      safeAbort(tx);
+      const preservedSession = txState.session;
+      return {
+        status: "duplicate",
+        code: txState.code,
+        hasCompletedSession: true,
+        session: preservedSession,
+        ...(preservedSession?.mock_summary || {}),
+        results: preservedSession?.results || {},
+      };
+    }
+
+    const tombstoneKeys = new Set(allTombs.map((t) => `${t.question_id}::${t.revision}`));
+    const tombstoneMeta = metaRow?.value || { generation: 0, pc_confirmed: true, by_exam: {} };
+    const passageMap = new Map();
+    for (const pack of allPacks) {
+      for (const p of pack.passages || []) {
+        passageMap.set(makePassageKey(pack.pack_id, p.passage_id), p);
+      }
+    }
+    const mediaKeys = new Set(allMedia.map((m) => m.asset_key));
+    const targetStandardsByExam = buildTargetStandardsByExam(allPacks, {
+      target_standards_by_exam: stdRow?.value,
+    });
+    const activePackIds = getActivePackIdsForExam({ packs: allPacks }, examId);
+    const packMap = new Map(allPacks.map((p) => [p.pack_id, p]));
+
+    // Phase 1: Full pre-write verification for EVERY index 0..N-1 (zero writes before all checks pass)
+    const loadedQuestions = [];
+    const existingProgMap = new Map();
 
     for (let idx = 0; idx < questionIds.length; idx++) {
       const qid = questionIds[idx];
-      const question = await reqToPromise(qStore.get(qid));
-      if (!question) continue;
-
-      const selectedChoiceId = mockAnswers[idx] || null;
-      let authoritativeResult = "wrong";
-      let gradingMode = question.question_type === "mcq" ? "auto_mcq" : "self_check";
-
-      if (!selectedChoiceId) {
-        unansweredCount++;
-        authoritativeResult = "wrong";
-      } else if (question.question_type === "mcq") {
-        authoritativeResult =
-          selectedChoiceId === question.answer?.correct_choice_id ? "correct" : "wrong";
-      } else {
-        authoritativeResult = ["correct", "partial", "wrong"].includes(selectedChoiceId)
-          ? selectedChoiceId
-          : "wrong";
-        gradingMode = question.question_type === "composite" ? "composite" : "self_check";
+      const expectedRev = questionRevisions[qid];
+      if (!Number.isInteger(expectedRev) || expectedRev < 1) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "SESSION_REVISION_MISSING",
+          reason: `${idx + 1}번 문항(${qid})의 고정 판번호가 유효하지 않아 채점을 중단했습니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
       }
 
-      if (authoritativeResult === "correct") correctCount++;
-      else wrongCount++;
+      const [question, existingProgress] = await Promise.all([
+        reqToPromise(qStore.get(qid)),
+        reqToPromise(progStore.get(qid)),
+      ]);
 
-      bulkResults[idx] = {
-        result: authoritativeResult,
-        selectedChoiceId: question.question_type === "mcq" ? selectedChoiceId : null,
-        gradingMode,
-        revision: Number(questionRevisions[qid] || question.revision || 1),
-        unanswered: !selectedChoiceId,
-      };
+      if (!question) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "QUESTION_MISSING",
+          reason: `${idx + 1}번 문항(${qid})을 저장소에서 찾을 수 없어 일괄 채점을 중단했습니다. 선택한 답안은 보존됩니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
+      }
 
+      if (examId && question.exam_id !== examId) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "EXAM_MISMATCH",
+          reason: `${idx + 1}번 문항(${qid})의 시험(${question.exam_id})이 모의고사 시험(${examId})과 불일치합니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
+      }
+
+      if (examId === "kh-advanced" && !isValidFiveChoiceMcq(question)) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "INVALID_FIVE_CHOICE_MCQ",
+          reason: `${idx + 1}번 문항(${qid})이 유효한 5지선다 객관식이 아니어서 채점을 중단했습니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
+      }
+
+      if (Number(question.revision || 1) !== Number(expectedRev)) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "REVISION_MISMATCH",
+          reason: `${idx + 1}번 문항(${qid}) 판번호가 변경되었습니다(세션 rev.${expectedRev} ≠ 저장소 rev.${question.revision}). 답안은 보존됩니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
+      }
+
+      if (activePackIds.size > 0 && question._pack_id && !activePackIds.has(question._pack_id)) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "INACTIVE_PACK",
+          reason: `${idx + 1}번 문항(${qid})이 비활성 콘텐츠 팩에 속해 일괄 채점을 중단했습니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
+      }
+
+      const packObj = packMap.get(question._pack_id);
+      const guard = evaluateQuestionEligibility(question, packObj, {
+        tombstoneKeys,
+        progress: existingProgress || null,
+        passageMap,
+        mediaKeys,
+        todayKst,
+        tombstoneMeta,
+        targetStandardsByExam,
+      });
+
+      if (!guard.eligible) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: guard.code,
+          reason: `${idx + 1}번 문항(${qid}) 출제 차단(${guard.reason}). 선택한 답안은 보존됩니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
+      }
+
+      const ansCheck = isValidAnswerTokenForQuestion(question, mockAnswers[idx]);
+      if (!ansCheck.ok) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: ansCheck.code,
+          reason: `${idx + 1}번 문항(${qid}): ${ansCheck.reason} 채점을 중단하고 답안을 보존했습니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
+      }
+
+      loadedQuestions.push(question);
+      existingProgMap.set(qid, existingProgress || null);
+    }
+
+    // Phase 2: Index-aligned authoritative grading & atomic writes
+    const graded = gradeRealisticMockExam(loadedQuestions, pointMap, mockAnswers, examId);
+    const bulkResults = graded.results;
+    let addedLogs = 0;
+
+    for (let idx = 0; idx < loadedQuestions.length; idx++) {
+      const question = loadedQuestions[idx];
+      const qid = question.id;
+      const r = bulkResults[idx];
       const submitKey = `${sessionId}::${idx}`;
-      const existingLog = await reqToPromise(logStore.get(submitKey));
-      if (existingLog) continue;
 
-      const existingProgress = await reqToPromise(progStore.get(qid));
+      const existingProgress = existingProgMap.get(qid);
       const prev = existingProgress || {
         question_id: question.id,
         exam_id: question.exam_id,
@@ -1219,38 +1712,31 @@ export async function recordMockSubmissionBulkAtomic({
         last_result: null,
         last_studied_date: null,
         favorite: false,
+        bookmarked: false,
+        pinned_summary: false,
         reports_by_revision: {},
         last_revision: question.revision || 1,
       };
 
       const isFirstAttempt = prev.attempts === 0;
+      const authoritativeResult = r.result;
+      const selectedChoiceId = r.selectedChoiceId;
       let unresolved = prev.unresolved;
       let reviewLevel = prev.review_level || 0;
       let nextReviewDate = prev.next_review_date;
+      let wrongNoteActive = Boolean(prev.wrong_note_active || prev.wrong_count > 0 || prev.unresolved);
+      let wrongNoteDismissed = Boolean(prev.wrong_note_dismissed);
+      let lastWrongChoiceId = prev.last_wrong_choice_id ?? null;
+      let lastWrongAt = prev.last_wrong_at ?? null;
 
       if (authoritativeResult === "wrong" || authoritativeResult === "partial") {
         unresolved = true;
         reviewLevel = 0;
         nextReviewDate = addDaysKst(todayKst, 1);
-      } else if (
-        authoritativeResult === "correct" &&
-        prev.next_review_date &&
-        todayKst >= prev.next_review_date &&
-        prev.last_studied_date !== todayKst
-      ) {
-        if (reviewLevel === 0) {
-          reviewLevel = 1;
-          unresolved = true;
-          nextReviewDate = addDaysKst(todayKst, 3);
-        } else if (reviewLevel === 1) {
-          reviewLevel = 2;
-          unresolved = false;
-          nextReviewDate = addDaysKst(todayKst, 7);
-        } else {
-          reviewLevel = 3;
-          unresolved = false;
-          nextReviewDate = null;
-        }
+        wrongNoteActive = true;
+        wrongNoteDismissed = false;
+        lastWrongChoiceId = selectedChoiceId;
+        lastWrongAt = nowIso;
       }
 
       progStore.put({
@@ -1262,6 +1748,11 @@ export async function recordMockSubmissionBulkAtomic({
         wrong_count: prev.wrong_count + (authoritativeResult === "wrong" ? 1 : 0),
         partial_count: (prev.partial_count || 0) + (authoritativeResult === "partial" ? 1 : 0),
         unresolved,
+        wrong_note_active: wrongNoteActive,
+        wrong_note_dismissed: wrongNoteDismissed,
+        last_selected_choice_id: selectedChoiceId,
+        last_wrong_choice_id: lastWrongChoiceId,
+        last_wrong_at: lastWrongAt,
         review_level: reviewLevel,
         next_review_date: nextReviewDate,
         last_result: authoritativeResult,
@@ -1275,12 +1766,12 @@ export async function recordMockSubmissionBulkAtomic({
         session_id: sessionId,
         item_index: idx,
         question_id: question.id,
-        revision: question.revision || 1,
+        revision: Number(question.revision || 1),
         exam_id: question.exam_id,
         unit_id: question.unit_id,
         result: authoritativeResult,
-        grading_mode: gradingMode,
-        selected_choice_id: question.question_type === "mcq" ? selectedChoiceId : null,
+        grading_mode: r.gradingMode,
+        selected_choice_id: selectedChoiceId,
         is_first_attempt: isFirstAttempt,
         date_kst: todayKst,
         submitted_at: nowIso,
@@ -1288,17 +1779,34 @@ export async function recordMockSubmissionBulkAtomic({
       addedLogs++;
     }
 
-    if (activeSessionUpdate) {
-      setStore.put({
-        key: "active_session",
-        value: {
-          ...activeSessionUpdate,
-          mock_submitted: true,
-          results: bulkResults,
-        },
-        updated_at: nowIso,
-      });
-    }
+    const committedSession = {
+      ...(activeSessionUpdate || storedSession || {}),
+      session_id: sessionId,
+      session_version: txState.nextVersion,
+      mock_submitted: true,
+      results: bulkResults,
+      mock_summary: {
+        total: graded.total,
+        correctCount: graded.correctCount,
+        wrongCount: graded.wrongCount,
+        unansweredCount: graded.unansweredCount,
+        accuracy: graded.accuracy,
+        score: graded.score,
+        maxPoints: graded.maxPoints,
+        normalizedScore: graded.normalizedScore,
+        grade: graded.grade,
+        gradeLabel: graded.gradeLabel,
+        passed: graded.passed,
+        partBreakdown: graded.partBreakdown,
+        weakParts: graded.weakParts,
+      },
+    };
+
+    setStore.put({
+      key: "active_session",
+      value: committedSession,
+      updated_at: nowIso,
+    });
 
     const prevBackupMeta = backupRow?.value || { last_backup_at: null, answers_since_backup: 0 };
     setStore.put({
@@ -1311,15 +1819,7 @@ export async function recordMockSubmissionBulkAtomic({
     });
 
     await txDone(tx);
-    const total = questionIds.length;
-    return {
-      total,
-      correctCount,
-      wrongCount,
-      unansweredCount,
-      accuracy: total > 0 ? Math.round((correctCount / total) * 1000) / 10 : 0,
-      results: bulkResults,
-    };
+    return { status: "saved", session: committedSession, ...graded };
   } catch (err) {
     safeAbort(tx);
     throw err;
@@ -1454,26 +1954,54 @@ function mergeReportsByRevision(backupProg, localProg) {
  * - Locks per-exam PC confirmation whenever installed pack generation < required generation
  */
 export async function restoreBackupAtomic(backupPayload) {
+  // Pre-write structural validation BEFORE opening transaction or clearing existing records (Codex §150 #7)
+  const structErr = validateBackupStructureSync(backupPayload);
+  if (structErr) {
+    throw new Error(`복원 사전 검증 실패 (기존 데이터 보존됨): ${structErr}`);
+  }
+
   const db = await openDB();
   const nowIso = getKstIsoNow();
 
   const tx = db.transaction(
-    ["packs", "study_progress", "study_logs", "settings", "tombstones"],
+    ["packs", "questions", "study_progress", "study_logs", "settings", "tombstones"],
     "readwrite"
   );
 
   try {
     const packStore = tx.objectStore("packs");
+    const qStore = tx.objectStore("questions");
     const progStore = tx.objectStore("study_progress");
     const logStore = tx.objectStore("study_logs");
     const setStore = tx.objectStore("settings");
     const tombStore = tx.objectStore("tombstones");
 
-    const [existingPacks, existingProgs, existingMetaRow] = await Promise.all([
+    const [existingPacks, existingQuestions, existingProgs, existingMetaRow] = await Promise.all([
       reqToPromise(packStore.getAll()),
+      reqToPromise(qStore.getAll()),
       reqToPromise(progStore.getAll()),
       reqToPromise(setStore.get("tombstone_meta")),
     ]);
+
+    let restoredActiveSession = backupPayload.active_session;
+    let detachedSessionReason = null;
+    if (backupPayload.active_session) {
+      const questionsMap = new Map(existingQuestions.map((q) => [q.id, q]));
+      const assessment = assessActiveSessionRestore(backupPayload.active_session, { questionsMap });
+      if (assessment.status === "invalid") {
+        safeAbort(tx);
+        throw new Error(`복원 사전 검증 실패 (기존 데이터 보존됨): ${assessment.error}`);
+      }
+      if (assessment.status === "detach") {
+        restoredActiveSession = null;
+        detachedSessionReason = assessment.detachReason;
+      } else if (assessment.rebuiltMockSummary && restoredActiveSession) {
+        restoredActiveSession = {
+          ...restoredActiveSession,
+          mock_summary: assessment.rebuiltMockSummary,
+        };
+      }
+    }
 
     const localProgMap = new Map(existingProgs.map((p) => [p.question_id, p]));
 
@@ -1551,7 +2079,7 @@ export async function restoreBackupAtomic(backupPayload) {
       setStore.put({ key: "ui_prefs", value: backupPayload.ui_prefs, updated_at: nowIso });
     }
     if (backupPayload.active_session !== undefined) {
-      setStore.put({ key: "active_session", value: backupPayload.active_session, updated_at: nowIso });
+      setStore.put({ key: "active_session", value: restoredActiveSession, updated_at: nowIso });
     }
     if (backupPayload.concept_state !== undefined) {
       setStore.put({ key: "concept_state", value: backupPayload.concept_state, updated_at: nowIso });
@@ -1584,6 +2112,7 @@ export async function restoreBackupAtomic(backupPayload) {
       restored_logs: (backupPayload.study_logs || []).length,
       tombstone_generation: nextGlobalGen,
       pc_confirmed: pcConfirmed,
+      detached_active_session_reason: detachedSessionReason,
     };
   } catch (err) {
     safeAbort(tx);

@@ -1,5 +1,5 @@
 /* StudyNote Offline-First Service Worker (Path-Scoped Cache Cleanup) */
-const CACHE_VERSION = "v1.4.1";
+const CACHE_VERSION = "v1.5.1-20261229";
 const SCOPE_PATH = new URL(self.registration.scope).pathname;
 const SCOPE_PREFIX = `studynote-shell:${SCOPE_PATH}:`;
 const CACHE_NAME = `${SCOPE_PREFIX}${CACHE_VERSION}`;
@@ -15,6 +15,7 @@ const CORE_ASSETS = [
   "./icons/icon-512.svg",
   "./icons/sprite.svg",
   "./js/constants.js",
+  "./js/mock_exam.js",
   "./js/pack_parser.js",
   "./js/db.js",
   "./js/guard.js",
@@ -43,7 +44,14 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      await cache.addAll(CORE_ASSETS);
+      await Promise.all(
+        CORE_ASSETS.map(async (url) => {
+          const req = new Request(url, { cache: "reload" });
+          const res = await fetch(req);
+          if (!res.ok) throw new Error(`SW precache failed (${res.status}): ${url}`);
+          await cache.put(url, res);
+        })
+      );
       // Precache optional local vendor JS + CSS + core KaTeX fonts if placed locally
       for (const url of OPTIONAL_VENDOR_ASSETS) {
         try {

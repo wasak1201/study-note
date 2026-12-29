@@ -1,6 +1,13 @@
-import { EXAM_SHORT_LABELS, escapeHtml, getKstDateString } from "./constants.js";
+import {
+  EXAM_SHORT_LABELS,
+  escapeHtml,
+  getActivePackIdsForExam,
+  getCanonicalPartMeta,
+  getKstDateString,
+} from "./constants.js";
 import { partitionQuestionsByGuard } from "./engine.js";
 import { renderMathBlockHtml } from "./math_renderer.js";
+import { isPersonalStandardZipPack } from "./guard.js";
 import { inferStudyType } from "./pack_parser.js";
 
 /**
@@ -350,20 +357,31 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
   }
 
   // Also accept verified concepts loaded from standalone textbook/full packs (concepts store)
-  // and personal Standard Multi-Cert ZIP concepts (unless tombstoned)
+  // and personal Standard Multi-Cert ZIP concepts (unless tombstoned or in an inactive legacy pack)
   const storedMap = snapshot.storedConceptMap || new Map();
   const packMap = snapshot.packMap || new Map((snapshot.packs || []).map((p) => [p.pack_id, p]));
+  const activePackCache = new Map();
+  const isStoredPackActive = (sc) => {
+    if (!sc?._pack_id || !(snapshot.packs?.length > 0)) return true;
+    const key = sc.exam_id || "__all__";
+    if (!activePackCache.has(key)) {
+      activePackCache.set(key, getActivePackIdsForExam(snapshot, sc.exam_id));
+    }
+    const set = activePackCache.get(key);
+    return set.size === 0 || set.has(sc._pack_id);
+  };
+
   const conceptIdsAll = new Set([...grouped.keys()]);
   for (const [cid, sc] of storedMap.entries()) {
     if (!sc) continue;
+    if (!isStoredPackActive(sc)) continue;
     if (snapshot.tombstoneKeys?.has(`${cid}::${sc.revision || 1}`)) continue;
     const scPack = packMap.get(sc._pack_id);
-    const isPersonalCertZip =
-      scPack?.pack_format === "standard_cert_zip" || sc._pack_format === "standard_cert_zip";
+    const isPersonalCertZip = isPersonalStandardZipPack(scPack);
     const isVerifiedStored =
       sc.status === "verified" &&
-      sc.verification?.human_checked === true &&
-      sc.verification?.approved_at;
+      (sc.verification?.human_checked === true || sc.human_checked === true) &&
+      (sc.verification?.approved_at || sc.approved_at);
     if (isPersonalCertZip || isVerifiedStored) {
       conceptIdsAll.add(cid);
     }
@@ -381,9 +399,17 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
     const studyType = inferStudyType(examId, packObj?.study_type);
     const unitId = sc?.unit_id || primary.unit_id;
     const unitMeta = snapshot.unitMap?.get(unitId);
-    const unitTitle = sc?.unit_title || unitMeta?.title || unitId;
-    const unitOrder = sc?.unit_order ?? unitMeta?.order ?? 99;
-    const partLabel = sc?.part_label || unitMeta?.title || unitTitle;
+    const canonPart = getCanonicalPartMeta(
+      examId,
+      unitId,
+      sc?.part_label || unitMeta?.title || sc?.unit_title || unitId,
+      sc?.part_order ?? unitMeta?.order ?? 99
+    );
+    const unitTitle = sc?.unit_title || canonPart.title;
+    const unitOrder = sc?.unit_order ?? canonPart.order ?? 99;
+    const partKey = canonPart.partKey;
+    const partLabel = canonPart.title;
+    const partOrder = canonPart.order;
     const chapterId = sc?.chapter_id || sc?.chapter_code || unitTitle || conceptId;
     const chapterTitle = sc?.chapter_title || sc?.unit_title || unitTitle;
     const chapterOrder = sc?.chapter_order ?? unitOrder;
@@ -478,7 +504,9 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
       unitId,
       unitTitle,
       unitOrder,
+      partKey,
       partLabel,
+      partOrder,
       chapterId,
       chapterCode: sc?.chapter_code || "",
       chapterTitle,
@@ -510,7 +538,8 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
 
   concepts.sort((a, b) => {
     if (a.examId !== b.examId) return a.examId.localeCompare(b.examId);
-    if (a.unitOrder !== b.unitOrder) return a.unitOrder - b.unitOrder;
+    if ((a.partOrder ?? 99) !== (b.partOrder ?? 99)) return (a.partOrder ?? 99) - (b.partOrder ?? 99);
+    if ((a.chapterOrder ?? 99) !== (b.chapterOrder ?? 99)) return (a.chapterOrder ?? 99) - (b.chapterOrder ?? 99);
     return a.conceptId.localeCompare(b.conceptId);
   });
 

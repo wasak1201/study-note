@@ -1,8 +1,8 @@
 # 합격노트(StudyNote) v1.0 — 프로젝트 진행 상태 (PROJECT_STATE)
 
-> **최종 업데이트:** 2026-12-27 (한국 시간)
-> **현재 단계:** **Track B — Part 01 (`ch01`~`ch03`: 6개념·24문항) 사용자 `verified` 승인 및 3종 팩(`.studynote.zip`) 빌드 완료** · Part 02 (`ch04` 고구려의 발전과 5세기 전성기) 대기
-> **구현 상태:** 무빌드 정적 PWA(`app/` **v1.3.0**, Track A 완료·무수정 유지), 승인 완료 한국사 문항 총 **34문항**(시범 10 + Part 01 24) + 승인 기본서 **6개념** (`dist/packs/kh-part01-{full,questions,textbook}-1.0.0.studynote.zip` 및 `tombstones.json` 로컬 빌드 완료, 기존 배치 1~3 30문항 `needs_review` 보존, 총 64문항 ID 중복 0건)
+> **최종 업데이트:** 2026-12-28 (한국 시간)
+> **현재 단계:** **멀티 자격증 모바일 학습·퀴즈 앱(PWA `v1.4.0`) 구현 완료** · 콘텐츠 Track B Part 01~06(`ch01`~`ch33`: 67개념·265문항) 원본 일괄 통검수 PASS 상태 (`verified` 승격·팩 빌드 사용자 재승인 대기, Part 07 보류)
+> **구현 상태:** 무빌드 정적 Empty-Shell PWA(`app/` **v1.4.0**, 100% 로컬 ZIP 파싱·IndexedDB 저장, 외부 CDN 0건, 표준 멀티 자격증 ZIP `manifest.json + raw/textbooks + raw/questions + assets` 및 기존 `.studynote.zip` 양방향 지원, Warm Paper `#F7F5F0` / Soft Sage `#3B6352` + 다크 모드, 4탭·3단계 개념 드릴다운·자격증별 3종 템플릿·전체화면 확대 뷰어·모의고사 일괄 채점·하단 4버튼 도크·암기요약 A4 PDF 출력). 자동 검증: Node `16/16 PASS`, Python `18/18 PASS`, 실제 Part 01~06 가상 ZIP 파싱(67개념·265문항·133개 미디어 0누락) 통과.
 
 ---
 
@@ -195,6 +195,12 @@ Phase 3(시범 검토 및 스키마 구축)과 Phase 4(PWA 기술 스파이크) 
 - **상세 이론 가독성 개선 (`app/js/concepts.js`, `app/js/app.js`, `app/styles/main.css`):** `renderConceptDetailHtml()` 및 `renderConceptInlineHtml()` 신설로 `<!-- concept:KH-... -->` 주석·`### 제목 ###`·멀티라인 `**` 순차 짝짓기(`normalizeBoldBlock`)·XSS 선이스케이프 완성, 개념 카드 상단 `KH-P01-...` 코드 노출 제거.
 - **개념서 파트별 아코디언:** 기본 접힘 상태에서 파트를 누르면 세부 단원·개념이 펼쳐지며, 검색/필터 중 임시 접힘(`filterCollapsedParts`) 분리로 필터 해제 시 기존 `expandedParts` 원상 복구 및 키보드 포커스 복귀, 360px 무공백 장문·번호 항목 넘침 방어(`secOverflow=false`) 확인. Part 01 `part_label` 통일 및 `v1.0.2` 3종 팩 빌드 완료.
 - **자동 검증 및 감사:** `node --check` 11/11, `node --test` **14/14**, `unittest` **18/18**, Part 01 6개념 기호 누출 **0건**, **Codex 최종 재감사 PASS (잔여 결함 0건)**.
+
+### 4.7 Track B 한국사 심화 Part 01~04 원본 통검수 PASS & Part 05 초안 일괄 제작 (2026-12-28 실행)
+- **Part 01~04 (`ch01`~`ch21`) 완료 현황:** 총 **43개념 · 도판 43종 · 문화재 실물 사진 46장 · 169문항(`H-000041`~`H-000209`)** Codex 원본 일괄 통검수 전원 **PASS** (`HANDOFF.md` §56, §62, §74). 사용자 피드백 반영으로 전체 도판 CSS 격리·넘침 0건 수정·웜 페이퍼/세이지 톤 통일·본문 인라인 사진 배치·접이식 문제 UI 미리보기(`notes/part01_04_review.html`) 구축 완료. (팩 빌드는 사용자 지시에 따라 전체 완료 후 일괄 진행 보류, 전원 `needs_review` 유지.)
+- **Part 05 (`ch22`~`ch27`, 조선 후기) 일괄 제작 완료 (`HANDOFF.md` §75):**
+  - 기본서 6파일(**12개념** `KH-P05-C22-S01`~`KH-P05-C27-S02`), 웜 페이퍼/세이지 스코프 SVG **12종**(넘침 0건), 실물 사진 **10장**, 연계 문항 **48건**(`H-000210`~`H-000257`, 전역 고유 ID **257건**), 블라인드 패킷 6파일(누출 0건) 및 팩트 체크리스트 6파일 생성.
+  - `validate_bank.py` (`ch22`~`ch27` 6/6) **ERROR 0 / WARNING 0**, `node --test` **14/14 PASS**, `python -m unittest` **18/18 PASS**, 기존 `*_blind_result.json` 21파일 원형 보존 → **Codex 48문항 전체 독립 블라인드 감사 대기 (`READY_FOR_CODEX_REVIEW`)**.
 
 ---
 

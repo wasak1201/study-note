@@ -4,6 +4,8 @@ import {
   EXAM_LABELS,
   EXAM_PAST_CONFIG,
   EXAM_SHORT_LABELS,
+  KH_CANONICAL_PARTS,
+  KH_MOCK_EXAM_CONFIG,
   MASTERY_LABELS,
   PACK_TYPE_LABELS,
   QUESTION_TYPE_LABELS,
@@ -11,6 +13,8 @@ import {
   STUDY_TYPE_LABELS,
   createSessionId,
   escapeHtml,
+  getActivePackIdsForExam,
+  getCanonicalPartMeta,
   getKstDateString,
   getKstIsoNow,
   makeMediaKey,
@@ -19,34 +23,60 @@ import {
 } from "./constants.js";
 import {
   applyPcTombstonesAtomic,
+  clearActiveSessionAtomic,
   deletePackAtomic,
+  dismissWrongNoteAtomic,
   getMediaBlob,
   importPackAtomic,
   loadSnapshot,
   recordMockSubmissionBulkAtomic,
   recordSubmissionAtomic,
   reportQuestionAtomic,
+  resetLearningDataAtomic,
   restoreBackupAtomic,
+  saveActiveSessionAtomic,
   saveUserPastQuestionAtomic,
   setMasteryAtomic,
   setSetting,
+  startActiveSessionAtomic,
+  toggleQuestionBookmarkAtomic,
   toggleQuestionSummaryPinAtomic,
   validatePackTypeAndContents,
 } from "./db.js";
-import { checkQuestionEligibility, isRevisionReported } from "./guard.js";
+import { evaluateQuestionEligibility } from "./guard.js";
 import {
-  buildMasteryExportJson,
   computeMasterySummary,
   computeStudyStats,
   getActiveReports,
+  getBookmarkedQuestions,
+  getInstantSessionUngradedInfo,
+  getManualSummaryQuestions,
+  getMaskedActiveMockQuestionIds,
+  getWrongNoteQuestions,
+  isConceptInManualSummary,
+  isQuestionBookmarked,
+  isQuestionInManualSummary,
+  isQuestionInWrongNote,
+  normalizeQuizSessionDrafts,
   partitionQuestionsByGuard,
 } from "./engine.js";
+import {
+  buildRealisticMockExam,
+  createCrossTabSyncTracker,
+  createQuizSyncController,
+  createSummaryPrintController,
+  evaluateCrossTabQuizSync,
+  executeRestoreCommitFlow,
+  getActiveSessionPrintSignature,
+  isValidFiveChoiceMcq,
+  recoverQuizSaveFromTransientError,
+  resolveQuizNextBoundaryAction,
+  resolveQuizResumeTarget,
+} from "./mock_exam.js";
 import { buildBackupJson, validateBackupPayload } from "./backup.js";
 import { initOfflineKatex, isKatexLoaded, renderMathBlockHtml } from "./math_renderer.js";
 import { readZipFile } from "./zip_reader.js";
 import {
-  buildUserPastExportBank,
-  getUserPastPackId,
   groupPastQuestionsByRound,
   validateAndBuildPastQuestion,
 } from "./past_exam.js";
@@ -58,11 +88,13 @@ import {
   renderResponsiveTableHtml,
 } from "./concepts.js";
 import {
+  assertSafeSvgBytes,
   buildSummaryPrintHtml,
   detectZipPackFormat,
   getInstalledCerts,
   normalizeAccentColor,
   parseStandardCertZipEntries,
+  parseStudyNoteZipEntries,
 } from "./pack_parser.js";
 
 const SYNC_CHANNEL_NAME = "studynote-db-sync";
@@ -111,27 +143,36 @@ function svgIcon(name, cls = "") {
 
 function renderCertIconHtml(iconVal, cls = "ico-sm") {
   const raw = String(iconVal || "").trim();
-  if (KNOWN_SVG_ICONS.has(raw)) {
-    return svgIcon(raw, cls);
-  }
-  if (raw && raw.length <= 4) {
-    return `<span aria-hidden="true">${escapeHtml(raw)}</span>`;
-  }
+  if (KNOWN_SVG_ICONS.has(raw)) return svgIcon(raw, cls);
+  if (raw && raw.length <= 4) return `<span aria-hidden="true">${escapeHtml(raw)}</span>`;
   return svgIcon("book-open", cls);
 }
 
 const CHEVRON_RIGHT_SVG = svgIcon("chevron-right");
 
+const MODAL_IDS = [
+  "image-modal",
+  "session-conflict-modal",
+  "quiz-finish-modal",
+  "cert-sheet-modal",
+  "search-modal",
+  "jump-modal",
+  "past-exam-modal",
+  "report-modal",
+  "restore-modal",
+];
+
 const state = {
   tab: "home", // "home" | "concepts" | "study" | "summary" | "settings" | "quiz"
   prevTab: "home",
+  quizSubView: "hub", // "hub" | "wrong_note" | "bookmarks"
   snapshot: null,
   uiPrefs: { fontScale: 2, theme: "light", selectedExam: "" },
   conceptNav: {
     level: "parts", // "parts" | "chapters" | "detail"
     partKey: null,
     chapterKey: null,
-    conceptId: null,
+    focusConceptId: null,
     revealedCloze: new Set(),
   },
   conceptState: {
@@ -141,27 +182,48 @@ const state = {
     lastScrollY: 0,
     notes: {},
   },
-  conceptReturnContext: null,
+  conceptReturnContext: null, // { fromTab, quizSubView, scrollY }
   quizForm: {
-    mockCount: 20,
     partKey: "",
-    chapterKey: "",
     partCount: 10,
     partOrder: "random",
-    expandedPastRound: null,
   },
-  summaryFilter: "all", // "all" | "concepts" | "questions" | "wrong"
+  summaryFilter: "all", // "all" | "concepts" | "questions"
   editingPastQuestion: null,
   quiz: null,
+  quizSync: createQuizSyncController(),
+  crossTabSync: createCrossTabSyncTracker(),
+  pendingNewSession: null,
+  pendingFinishTarget: null,
+  pendingUngradedIndex: -1,
   pendingRestorePayload: null,
+  restoreBusy: false,
+  snapshotSyncError: null,
   reportTargetQuestion: null,
   objectUrls: [],
+  printObjectUrls: [],
   swReady: false,
   storagePersisted: false,
   currentKstDate: getKstDateString(),
   searchQuery: "",
   searchTimer: null,
-  zoomScale: 100,
+  zoom: {
+    scale: 1,
+    x: 0,
+    y: 0,
+    returnScrollY: 0,
+    lastTapAt: 0,
+    pointers: new Map(),
+    pinchStartDist: 0,
+    pinchStartScale: 1,
+    dragStartX: 0,
+    dragStartY: 0,
+    dragOriginX: 0,
+    dragOriginY: 0,
+    isDragging: false,
+  },
+  historyGuardActive: false,
+  suppressNextPop: false,
 };
 
 const els = {
@@ -174,13 +236,13 @@ const els = {
   btnHeaderJump: document.getElementById("btn-header-jump"),
   headerJumpText: document.getElementById("header-jump-text"),
   globalTopActions: document.getElementById("global-top-actions"),
-  btnOpenSettings: document.getElementById("btn-open-settings"),
   btnOpenSearch: document.getElementById("btn-open-search"),
   btnTopTheme: document.getElementById("btn-top-theme"),
   topThemeIco: document.getElementById("top-theme-ico"),
   quizTopActions: document.getElementById("quiz-top-actions"),
-  quizTimerPill: document.getElementById("quiz-timer-pill"),
   btnMockSubmitTop: document.getElementById("btn-mock-submit-top"),
+  btnTopBookmark: document.getElementById("btn-top-bookmark"),
+  topBookmarkIco: document.getElementById("top-bookmark-ico"),
   btnTopReport: document.getElementById("btn-top-report"),
   quizProgressTrack: document.getElementById("quiz-progress-track"),
   quizProgressFill: document.getElementById("quiz-progress-fill"),
@@ -217,6 +279,15 @@ const els = {
   restoreModal: document.getElementById("restore-modal"),
   restoreModalBody: document.getElementById("restore-modal-body"),
   btnConfirmRestore: document.getElementById("btn-confirm-restore"),
+  sessionConflictModal: document.getElementById("session-conflict-modal"),
+  sessionConflictBody: document.getElementById("session-conflict-body"),
+  btnConflictResume: document.getElementById("btn-conflict-resume"),
+  btnConflictReplace: document.getElementById("btn-conflict-replace"),
+  quizFinishModal: document.getElementById("quiz-finish-modal"),
+  quizFinishModalTitle: document.getElementById("quiz-finish-modal-title"),
+  quizFinishBody: document.getElementById("quiz-finish-body"),
+  btnFinishGotoUngraded: document.getElementById("btn-finish-goto-ungraded"),
+  btnFinishForceEnd: document.getElementById("btn-finish-force-end"),
 };
 
 let toastTimer = null;
@@ -234,16 +305,206 @@ function revokeObjectUrls() {
   state.objectUrls = [];
 }
 
-function openModal(id) {
-  document.getElementById(id)?.classList.remove("hidden");
+function revokePrintObjectUrls() {
+  for (const url of state.printObjectUrls) {
+    URL.revokeObjectURL(url);
+  }
+  state.printObjectUrls = [];
 }
 
-function closeModal(id) {
-  document.getElementById(id)?.classList.add("hidden");
+const summaryPrint = createSummaryPrintController({
+  getPrintSheetEl: () => els.printSheet,
+  getBodyEl: () => document.body,
+  revokeUrls: revokePrintObjectUrls,
+});
+
+function clearSummaryPrintSheet(reason = "manual") {
+  summaryPrint.clear(reason);
+}
+
+// ---------------------------------------------------------------------------
+// Android Back Button & Gesture Navigation Manager (REQ §1)
+// ---------------------------------------------------------------------------
+
+function isAtAppRoot() {
+  const anyModalOpen = MODAL_IDS.some((id) => !document.getElementById(id)?.classList.contains("hidden"));
+  if (anyModalOpen) return false;
+  return state.tab === "home";
+}
+
+function syncHistoryGuard() {
+  if (typeof window === "undefined" || !window.history || !window.history.pushState) return;
+  if (!isAtAppRoot() && !state.historyGuardActive) {
+    window.history.pushState({ studynoteGuard: true, ts: Date.now() }, "");
+    state.historyGuardActive = true;
+  } else if (isAtAppRoot() && state.historyGuardActive) {
+    // Release synthetic guard entry immediately when returning to root Home via UI buttons (Codex §150 #8)
+    state.suppressNextPop = true;
+    state.historyGuardActive = false;
+    window.history.back();
+  }
+}
+
+function pushSubHistory() {
+  if (typeof window === "undefined" || !window.history || !window.history.pushState) return;
+  if (!state.historyGuardActive) {
+    window.history.pushState({ studynoteGuard: true, ts: Date.now() }, "");
+    state.historyGuardActive = true;
+  }
+}
+
+function getTopOpenModalId() {
+  for (const id of MODAL_IDS) {
+    const el = document.getElementById(id);
+    if (el && !el.classList.contains("hidden")) return id;
+  }
+  return null;
+}
+
+function openModal(id) {
+  document.getElementById(id)?.classList.remove("hidden");
+  pushSubHistory();
+}
+
+function closeModal(id, options = {}) {
+  const el = document.getElementById(id);
+  if (!el || el.classList.contains("hidden")) return;
+  el.classList.add("hidden");
+  if (id === "quiz-finish-modal") {
+    state.pendingFinishTarget = null;
+    state.pendingUngradedIndex = -1;
+  }
+  if (id === "image-modal") {
+    const restoreY = state.zoom.returnScrollY;
+    resetZoomTransform();
+    requestAnimationFrame(() => window.scrollTo({ top: restoreY, behavior: "instant" }));
+  }
+  if (!options.fromPopState) {
+    syncHistoryGuard();
+  }
+}
+
+function restoreReturnScroll(ret) {
+  const targetY = Number(ret?.scrollY || 0);
+  const anchorQid = ret?.anchorQid || null;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      window.scrollTo({ top: targetY, behavior: "instant" });
+      if (anchorQid && targetY === 0) {
+        const card =
+          document.getElementById(`wrong-note-card-${anchorQid}`) ||
+          document.getElementById(`bookmark-card-${anchorQid}`);
+        card?.scrollIntoView({ behavior: "instant", block: "center" });
+      }
+    });
+  });
+}
+
+function handleAndroidBackAction(fromPopState = false) {
+  // 1. Zoom viewer
+  if (!els.imageModal?.classList.contains("hidden")) {
+    closeModal("image-modal", { fromPopState });
+    if (!fromPopState) syncHistoryGuard();
+    return true;
+  }
+
+  // 2. Any other modal/popup/bottom-sheet
+  const openMid = getTopOpenModalId();
+  if (openMid) {
+    closeModal(openMid, { fromPopState });
+    if (!fromPopState) syncHistoryGuard();
+    return true;
+  }
+
+  // 3 & 4. Concepts drilldown + Wrong Note / Bookmark / Quiz return
+  if (state.tab === "concepts") {
+    if (state.conceptNav.level === "detail") {
+      if (state.conceptReturnContext) {
+        const ret = state.conceptReturnContext;
+        state.conceptReturnContext = null;
+        if (ret.fromTab === "study" && ret.quizSubView) {
+          state.quizSubView = ret.quizSubView;
+          setTab("study", { preserveScroll: true, skipHistory: fromPopState });
+          restoreReturnScroll(ret);
+        } else if (ret.fromTab === "quiz" && state.quiz) {
+          setTab("quiz", { preserveScroll: true, skipHistory: fromPopState });
+          restoreReturnScroll(ret);
+        } else {
+          setTab(ret.fromTab || "home", { preserveScroll: true, skipHistory: fromPopState });
+          restoreReturnScroll(ret);
+        }
+        return true;
+      }
+      state.conceptNav.level = "chapters";
+      state.conceptNav.focusConceptId = null;
+      render();
+      window.scrollTo({ top: 0, behavior: "instant" });
+      if (!fromPopState) syncHistoryGuard();
+      return true;
+    }
+    if (state.conceptNav.level === "chapters") {
+      state.conceptNav.level = "parts";
+      state.conceptNav.partKey = null;
+      render();
+      window.scrollTo({ top: 0, behavior: "instant" });
+      if (!fromPopState) syncHistoryGuard();
+      return true;
+    }
+    setTab("home", { skipHistory: fromPopState });
+    return true;
+  }
+
+  // 5. Quiz view (preserve progress & unsaved local drafts, NEVER clobber in-flight submission or another tab's session!)
+  if (state.tab === "quiz") {
+    if (state.quiz?.busy) {
+      showToast("채점 저장 중입니다. 잠시만 기다려 주세요.");
+      return true;
+    }
+    const isSubmittedMock =
+      state.quiz?.session?.quiz_mode === "mock" && state.quiz?.session?.mock_submitted === true;
+    if (state.quiz && !isSubmittedMock) {
+      if (state.quiz.saveError || state.quizSync.hasSaveError()) {
+        showToast("미저장 답안을 임시 보관했습니다. 이어서 풀기에서 다시 저장할 수 있습니다.");
+      } else if (!state.quizSync.hasPendingTasks()) {
+        const storedSnap = state.snapshot?.settings?.active_session || null;
+        const localSess = state.quiz.session;
+        const alreadySynced =
+          storedSnap &&
+          storedSnap.session_id === localSess.session_id &&
+          Number(storedSnap.current_index || 0) === Number(localSess.current_index || 0) &&
+          JSON.stringify(storedSnap.draft_choices || {}) === JSON.stringify(localSess.draft_choices || {}) &&
+          JSON.stringify(storedSnap.mock_answers || {}) === JSON.stringify(localSess.mock_answers || {});
+        if (!alreadySynced) {
+          persistActiveQuizSession().catch(() => {});
+        }
+      }
+    }
+    const target = state.prevTab && state.prevTab !== "quiz" ? state.prevTab : "study";
+    setTab(target, { skipHistory: fromPopState });
+    return true;
+  }
+
+  // 6. Quiz subviews (wrong_note / bookmarks) -> Quiz Hub
+  if (state.tab === "study" && state.quizSubView !== "hub") {
+    state.quizSubView = "hub";
+    render();
+    window.scrollTo({ top: 0, behavior: "instant" });
+    if (!fromPopState) syncHistoryGuard();
+    return true;
+  }
+
+  // 6b. Any non-Home top tab -> Home
+  if (state.tab !== "home") {
+    setTab("home", { skipHistory: fromPopState });
+    return true;
+  }
+
+  // 7. At top-level Home: let Android exit cleanly
+  return false;
 }
 
 function notifyDbChanged(reason = "update") {
-  const payload = { type: "DB_CHANGED", reason, ts: Date.now() };
+  const payload = { type: "DB_CHANGED", reason, ts: Date.now(), event_id: createSessionId() };
   try {
     syncChannel?.postMessage(payload);
   } catch {
@@ -269,6 +530,7 @@ function applyUiPrefs() {
   const accent = normalizeAccentColor(activeCert?.accent_color, DEFAULT_ACCENT_COLOR);
 
   document.documentElement.style.setProperty("--cert-accent", accent);
+  document.documentElement.dataset.theme = isDark ? "dark" : "light";
   document.body.dataset.fontScale = String(state.uiPrefs.fontScale || 2);
   document.body.dataset.theme = isDark ? "dark" : "light";
 
@@ -290,6 +552,9 @@ function applyUiPrefs() {
 }
 
 async function refreshSnapshot() {
+  const prevPrintSig = state.snapshot
+    ? getActiveSessionPrintSignature(state.snapshot, state.uiPrefs?.selectedExam || "")
+    : null;
   state.snapshot = await loadSnapshot();
   if (state.snapshot.settings.ui_prefs) {
     state.uiPrefs = { ...state.uiPrefs, ...state.snapshot.settings.ui_prefs };
@@ -309,6 +574,10 @@ async function refreshSnapshot() {
   if (certs.length > 0 && !certs.some((c) => c.cert_id === state.uiPrefs.selectedExam)) {
     state.uiPrefs.selectedExam = certs[0].cert_id;
   }
+  const nextPrintSig = getActiveSessionPrintSignature(state.snapshot, state.uiPrefs?.selectedExam || "");
+  if (prevPrintSig !== null && prevPrintSig !== nextPrintSig) {
+    clearSummaryPrintSheet("snapshot_session_changed");
+  }
   applyUiPrefs();
 }
 
@@ -320,17 +589,17 @@ async function persistConceptState() {
 }
 
 async function switchActiveCert(certId) {
+  clearSummaryPrintSheet("cert_switch");
   state.uiPrefs.selectedExam = certId;
   state.conceptNav = {
     level: "parts",
     partKey: null,
     chapterKey: null,
-    conceptId: null,
+    focusConceptId: null,
     revealedCloze: new Set(),
   };
+  state.quizSubView = "hub";
   state.quizForm.partKey = "";
-  state.quizForm.chapterKey = "";
-  state.quizForm.expandedPastRound = null;
   state.conceptReturnContext = null;
   await setSetting("ui_prefs", state.uiPrefs);
   applyUiPrefs();
@@ -344,7 +613,7 @@ async function switchActiveCert(certId) {
 }
 
 // ---------------------------------------------------------------------------
-// Timers (Elapsed Timer for Mock Exam + KST Midnight Revalidation)
+// KST Midnight Revalidation & Service Worker Registration
 // ---------------------------------------------------------------------------
 
 let midnightTimer = null;
@@ -361,53 +630,108 @@ function scheduleNextKstMidnightCheck() {
   }, delayMs);
 }
 
-let quizElapsedTimer = null;
-function clearQuizTimer() {
-  if (quizElapsedTimer) {
-    clearInterval(quizElapsedTimer);
-    quizElapsedTimer = null;
+function flushDeferredCrossTabSyncIfNeeded() {
+  if (state.quiz?.busy) return;
+  const pendingReason = state.crossTabSync.getPendingReason();
+  if (pendingReason) {
+    revalidateActiveView("cross_tab_deferred", pendingReason).catch(() => {});
   }
 }
 
-function formatMmSs(totalSec) {
-  const s = Math.max(0, Math.floor(totalSec));
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
-}
+async function revalidateActiveView(reason = "", detailReason = "", eventTs = null, eventId = null) {
+  if (!state.snapshot) return;
+  const isCrossTab =
+    reason === "cross_tab" ||
+    reason === "cross_tab_storage" ||
+    reason === "cross_tab_deferred" ||
+    reason === "cross_tab_retry";
 
-function startQuizTimerIfNeeded() {
-  clearQuizTimer();
-  const sess = state.quiz?.session;
-  if (!sess || sess.quiz_mode !== "mock") {
-    els.quizTimerPill.classList.add("hidden");
+  let effectiveReason = detailReason;
+  if (reason === "cross_tab" || reason === "cross_tab_storage") {
+    const rec = state.crossTabSync.recordIncoming(detailReason, eventTs, eventId);
+    if (!rec.accepted) return;
+    effectiveReason = rec.effectiveReason;
+
+    // Immediately invalidate pre-change generation, print sheet & confirmation modals on authoritative remote change
+    if (rec.isAuthoritative) {
+      clearSummaryPrintSheet("cross_tab_authoritative");
+      const g = state.quizSync.getGeneration();
+      state.quizSync.markAborted(g, "cross_tab_reset");
+      invalidateFinishConfirmModal();
+      state.pendingNewSession = null;
+      if (els.sessionConflictModal && !els.sessionConflictModal.classList.contains("hidden")) {
+        closeModal("session-conflict-modal");
+      }
+    }
+  } else if (isCrossTab) {
+    effectiveReason = state.crossTabSync.getPendingReason() || detailReason;
+  }
+
+  // Defer reconciliation while quiz is busy; pendingReason stays armed and runs immediately on release (Codex §168 #2)
+  if (isCrossTab && state.quiz?.busy) {
     return;
   }
-  const renderTick = () => {
-    if (!state.quiz || state.tab !== "quiz") {
-      clearQuizTimer();
-      return;
-    }
-    const endMs = sess.mock_submitted && sess.mock_finished_ms ? sess.mock_finished_ms : Date.now();
-    const startMs = sess.started_ms || Date.now();
-    const elapsedSec = Math.max(0, Math.floor((endMs - startMs) / 1000));
-    els.quizTimerPill.classList.remove("hidden");
-    els.quizTimerPill.textContent = formatMmSs(elapsedSec);
-    if (sess.mock_submitted) {
-      clearQuizTimer();
-    }
-  };
-  renderTick();
-  if (!sess.mock_submitted) {
-    quizElapsedTimer = setInterval(renderTick, 1000);
-  }
-}
 
-async function revalidateActiveView(reason = "") {
-  if (!state.snapshot) return;
-  await refreshSnapshot();
+  try {
+    await refreshSnapshot();
+    state.snapshotSyncError = null;
+  } catch {
+    if (isCrossTab && state.crossTabSync.hasPendingAuthoritative()) {
+      const pending = state.crossTabSync.getPendingReason();
+      const label =
+        pending === "backup_restore"
+          ? "백업 복원"
+          : pending === "reset_learning"
+          ? "학습 기록 초기화"
+          : "콘텐츠 팩 변경";
+      state.snapshotSyncError = `다른 탭에서 ${label}이(가) 발생했으나 화면 조회에 실패했습니다. '화면 다시 불러오기'를 눌러 최신 상태를 반영해 주세요.`;
+      if (state.snapshot?.settings) {
+        state.snapshot.settings.active_session = null;
+      }
+      showToast(`다른 탭 ${label} 반영 조회에 실패했습니다. '화면 다시 불러오기'를 눌러 주세요.`);
+      render();
+    }
+    return;
+  }
+
   if (reason === "kst_midnight" && state.tab === "quiz") {
     showToast("한국 시간 자정이 경과하여 문항 상태를 다시 확인했습니다.");
+  }
+
+  if (isCrossTab) {
+    if (!state.quiz?.busy) {
+      const resolvedSyncReason = state.crossTabSync.getPendingReason() || effectiveReason;
+      state.crossTabSync.clearPending();
+      const decision = evaluateCrossTabQuizSync({
+        currentTab: state.tab,
+        localSession: state.quiz?.session || null,
+        storedSession: state.snapshot.settings.active_session || null,
+        syncReason: resolvedSyncReason,
+      });
+      if (decision.invalidateFinishModal) {
+        invalidateFinishConfirmModal();
+      }
+      if (decision.invalidateConflictModal) {
+        state.pendingNewSession = null;
+        if (els.sessionConflictModal && !els.sessionConflictModal.classList.contains("hidden")) {
+          closeModal("session-conflict-modal");
+        }
+      }
+      if (decision.action === "sync_snapshot_only") {
+        state.quizSync.bumpGeneration();
+        if (decision.clearLocalQuiz) state.quiz = null;
+      } else if (decision.action === "exit_to_study") {
+        state.quizSync.bumpGeneration();
+        state.quiz = null;
+        showToast(decision.reason);
+        setTab("study", { skipHistory: true });
+        return;
+      } else if (decision.action === "reload_in_quiz") {
+        if (decision.reason) showToast(decision.reason);
+        openQuizSession(decision.session, { forceDiscardUnsaved: Boolean(decision.forceReload) });
+        return;
+      }
+    }
   }
   render();
 }
@@ -436,7 +760,15 @@ async function registerServiceWorkerAsync() {
     return;
   }
   try {
-    const reg = await navigator.serviceWorker.register("./sw.js");
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    if (hadController && !registerServiceWorkerAsync._wiredControllerChange) {
+      registerServiceWorkerAsync._wiredControllerChange = true;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        showToast(`최신 앱 버전(v${APP_VERSION}) 캐시가 적용되었습니다. 새로고침하면 최신 화면이 반영됩니다.`);
+      });
+    }
+    const reg = await navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" });
+    reg.update().catch(() => {});
     const readyReg = await Promise.race([
       navigator.serviceWorker.ready,
       new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
@@ -459,14 +791,17 @@ async function requestPersistentStorage() {
 }
 
 // ---------------------------------------------------------------------------
-// Tab Navigation & Top Bar Chrome
+// Tab Navigation & Top Bar Chrome (5-Tab Layout: 홈·개념·퀴즈·암기요약·설정)
 // ---------------------------------------------------------------------------
 
 function setTab(tabName, options = {}) {
   revokeObjectUrls();
+  if (tabName !== "summary") {
+    clearSummaryPrintSheet("tab_leave_summary");
+  }
   if (tabName !== "quiz") {
-    clearQuizTimer();
-    if (!options.keepPrevTab && tabName !== "settings") {
+    invalidateFinishConfirmModal();
+    if (!options.keepPrevTab) {
       state.prevTab = tabName;
     }
   }
@@ -475,24 +810,28 @@ function setTab(tabName, options = {}) {
   const isQuiz = tabName === "quiz";
   const isSettings = tabName === "settings";
 
-  els.btnBack.classList.toggle("hidden", !isQuiz && !isSettings);
+  els.btnBack.classList.toggle("hidden", !isQuiz);
   els.btnCertSwitcher.classList.toggle("hidden", isQuiz || isSettings);
   els.headerTitle.classList.toggle("hidden", !isSettings);
   els.btnHeaderJump.classList.toggle("hidden", !isQuiz);
   els.quizTopActions.classList.toggle("hidden", !isQuiz);
-  els.globalTopActions.classList.toggle("hidden", isQuiz || isSettings);
+  els.globalTopActions.classList.toggle("hidden", isQuiz);
   els.quizProgressTrack.classList.toggle("hidden", !isQuiz);
   els.quizBottomBar.classList.toggle("hidden", !isQuiz);
-  els.bottomNav.classList.toggle("hidden", isSettings);
+  els.bottomNav.classList.remove("hidden");
   els.main.classList.toggle("quiz-mode", isQuiz);
 
   if (isSettings) {
-    els.headerTitle.textContent = "팩 관리 · 설정";
+    els.headerTitle.textContent = "설정";
   }
 
   const activeNavTab = isQuiz ? "study" : tabName;
   for (const btn of els.bottomNav.querySelectorAll(".nav-btn")) {
     btn.classList.toggle("active", btn.dataset.tab === activeNavTab);
+  }
+
+  if (!options.skipHistory) {
+    syncHistoryGuard();
   }
 
   applyUiPrefs();
@@ -545,65 +884,34 @@ async function handlePackFileSelect(file, expectedPackType = null) {
         tombstonesPayload: parsed.tombstonesPayload,
         mediaEntries,
         expectedPackType: null,
+        detectedFormat: "standard_cert_zip",
       });
 
+      clearSummaryPrintSheet("pack_import");
       state.uiPrefs.selectedExam = parsed.manifest.cert_id;
       await setSetting("ui_prefs", state.uiPrefs);
       notifyDbChanged("pack_import");
       await refreshSnapshot();
       closeModal("cert-sheet-modal");
       showToast(
-        `'${parsed.manifest.name}' 팩 불러오기 완료 (개념 ${summary.concept_count} · 문항 ${summary.question_count} · 자료 ${mediaEntries.length})`
+        `'${parsed.manifest.name}' 팩 불러오기 완료 (개념 ${summary.concept_count} · 문항 ${summary.question_count})`
       );
       if (state.tab === "settings") render();
       else setTab("home");
       return;
     }
 
-    // Legacy StudyNote .studynote.zip path (100% preserved)
-    const manifestText = zip.getText("manifest.json");
-    const questionsText = zip.getText("questions.json");
-    const conceptsText = zip.getText("concepts.json");
-    const tombstonesText = zip.getText("tombstones.json");
-
-    if (!manifestText || (!questionsText && !conceptsText)) {
-      throw new Error("필수 파일(manifest.json 및 questions.json/concepts.json 또는 raw/)이 누락된 ZIP입니다.");
-    }
-    if (!tombstonesText) {
-      throw new Error("필수 파일(tombstones.json)이 누락되었습니다. 표준 자격증 ZIP 또는 최신 StudyNote 팩을 선택해 주세요.");
-    }
-
-    const manifest = JSON.parse(manifestText);
-    const questions = questionsText ? JSON.parse(questionsText) : [];
-    const concepts = conceptsText ? JSON.parse(conceptsText) : [];
-    const units = JSON.parse(zip.getText("units.json") || "[]");
-    const passages = JSON.parse(zip.getText("passages.json") || "[]");
-    const tombstonesPayload = JSON.parse(tombstonesText);
-
-    if (!manifest.pack_id || !manifest.pack_version || !Array.isArray(questions) || !Array.isArray(concepts)) {
-      throw new Error("학습 팩 형식이 올바르지 않습니다.");
-    }
+    const parsedOfficial = parseStudyNoteZipEntries(zip.files);
+    const { manifest, units, passages, questions, concepts, tombstonesPayload, mediaEntriesRaw } =
+      parsedOfficial;
 
     validatePackTypeAndContents({ manifest, questions, concepts, expectedPackType });
 
-    const mediaEntries = [];
-    for (const [name, bytes] of zip.files.entries()) {
-      if (!name.startsWith("assets/")) continue;
-      const ext = name.split(".").pop()?.toLowerCase() || "";
-      const mimeMap = {
-        webp: "image/webp",
-        png: "image/png",
-        jpg: "image/jpeg",
-        jpeg: "image/jpeg",
-        svg: "image/svg+xml",
-      };
-      const mime_type = mimeMap[ext] || "application/octet-stream";
-      mediaEntries.push({
-        path: name,
-        mime_type,
-        blob: new Blob([bytes], { type: mime_type }),
-      });
-    }
+    const mediaEntries = mediaEntriesRaw.map((m) => ({
+      path: m.path,
+      mime_type: m.mime_type,
+      blob: new Blob([m.bytes], { type: m.mime_type }),
+    }));
 
     const summary = await importPackAtomic({
       manifest,
@@ -614,6 +922,7 @@ async function handlePackFileSelect(file, expectedPackType = null) {
       tombstonesPayload,
       mediaEntries,
       expectedPackType,
+      detectedFormat: "studynote_zip",
     });
 
     const firstExam = manifest.cert_id || manifest.exam_ids?.[0] || questions[0]?.exam_id || concepts[0]?.exam_id;
@@ -626,7 +935,7 @@ async function handlePackFileSelect(file, expectedPackType = null) {
     await refreshSnapshot();
     closeModal("cert-sheet-modal");
     showToast(
-      `${PACK_TYPE_LABELS[summary.pack_type] || "학습 팩"} 설치 완료 (${summary.pack_id}@${summary.pack_version}, 개념 ${summary.concept_count} · 문항 ${summary.question_count})`
+      `${PACK_TYPE_LABELS[summary.pack_type] || "학습 팩"} 설치 완료 (${summary.pack_id}@${summary.pack_version})`
     );
     render();
   } catch (err) {
@@ -635,7 +944,7 @@ async function handlePackFileSelect(file, expectedPackType = null) {
 }
 
 // ---------------------------------------------------------------------------
-// Empty Shell Prompt (Shown When 0 Packs Loaded)
+// Empty Shell & Cert Data Selectors (Strict Independence of Wrong/Bookmark/Summary)
 // ---------------------------------------------------------------------------
 
 function renderEmptyShellHtml() {
@@ -661,58 +970,47 @@ function bindEmptyImportTrigger() {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Active Cert Summary & Concept Hierarchy Helpers
-// ---------------------------------------------------------------------------
-
-function getCertPinnedAndWrongData(certId) {
+function getCertStudyData(certId) {
   const catalog = buildVerifiedConceptCatalog(state.snapshot);
   const examConcepts = catalog.concepts.filter((c) => c.examId === certId);
-  const notesMap = state.conceptState.notes || {};
-  const pinnedConcepts = examConcepts.filter(
-    (c) => notesMap[c.conceptId]?.pinned || notesMap[c.conceptId]?.favorite
-  );
-
   const { eligible } = partitionQuestionsByGuard(state.snapshot, certId);
-  const eligibleMap = new Map(eligible.map((q) => [q.id, q]));
+  const notesMap = state.conceptState.notes || {};
 
-  const pinnedQuestions = [];
-  const wrongQuestions = [];
+  // Strictly manual Memorization Summary items ONLY (REQ §16)
+  const pinnedConcepts = examConcepts.filter((c) => isConceptInManualSummary(notesMap[c.conceptId]));
+  const pinnedQuestionRows = getManualSummaryQuestions(state.snapshot, certId);
+  const pinnedQuestions = pinnedQuestionRows.map((r) => r.question);
 
-  for (const q of eligible) {
-    const p = state.snapshot.progressMap.get(q.id);
-    if (!p) continue;
-    if (p.pinned_summary || p.favorite) {
-      pinnedQuestions.push(q);
-    }
-    if (p.unresolved) {
-      wrongQuestions.push(q);
-    }
-  }
+  // Independent Wrong Note & Bookmark lists (REQ §14, §15, §18)
+  const wrongRows = getWrongNoteQuestions(state.snapshot, certId);
+  const bookmarkRows = getBookmarkedQuestions(state.snapshot, certId);
 
   return {
     catalog,
     examConcepts,
     eligible,
-    eligibleMap,
     pinnedConcepts,
     pinnedQuestions,
-    wrongQuestions,
-    totalSummaryCount: pinnedConcepts.length + pinnedQuestions.length + wrongQuestions.length,
+    manualSummaryCount: pinnedConcepts.length + pinnedQuestions.length,
+    wrongRows,
+    bookmarkRows,
   };
 }
 
+/**
+ * Builds canonical Part -> Chapter -> Concepts hierarchy strictly sorted by canonical part order & chapter order.
+ */
 function buildPartChapterTree(concepts) {
   const partMap = new Map();
   const notesMap = state.conceptState.notes || {};
 
   for (const c of concepts) {
-    const pKey = c.partLabel || c.unitTitle || c.unitId || "기본 파트";
+    const pKey = c.partKey || c.unitId || c.partLabel || "기본 파트";
     if (!partMap.has(pKey)) {
       partMap.set(pKey, {
         partKey: pKey,
-        partTitle: pKey,
-        order: c.unitOrder ?? 99,
+        partTitle: c.partLabel || c.unitTitle || pKey,
+        order: c.partOrder ?? c.unitOrder ?? 99,
         chapters: new Map(),
         conceptCount: 0,
         doneCount: 0,
@@ -722,7 +1020,7 @@ function buildPartChapterTree(concepts) {
     part.conceptCount++;
     if (notesMap[c.conceptId]?.completed) part.doneCount++;
 
-    const chKey = c.chapterId || c.chapterTitle || c.conceptId;
+    const chKey = c.chapterCode || c.chapterId || c.chapterTitle || c.conceptId;
     if (!part.chapters.has(chKey)) {
       part.chapters.set(chKey, {
         chapterKey: chKey,
@@ -747,8 +1045,52 @@ function buildPartChapterTree(concepts) {
   return parts;
 }
 
+function getAllChaptersFlat(parts) {
+  const flat = [];
+  for (const p of parts) {
+    for (const ch of p.chapterList) {
+      flat.push({ part: p, chapter: ch });
+    }
+  }
+  return flat;
+}
+
+/**
+ * Builds a concise resume label without duplicating the active exam name (REQ §10).
+ */
+function formatConciseSessionLabel(session) {
+  if (!session) return "진행 중인 퀴즈";
+  const total = session.question_ids?.length || 0;
+  const cur = Math.min(total, (session.current_index || 0) + 1);
+  if (session.quiz_mode === "mock") {
+    return `실전 모의고사 · ${cur}/${total}문항`;
+  }
+  let base = String(session.short_label || session.mode_label || "퀴즈")
+    .replace(/^한국사\s*심화\s*/u, "")
+    .replace(/^KBS한국어\s*/u, "")
+    .replace(/^가스기사\s*실기\s*/u, "")
+    .replace(/\s*\(\d+문항\)\s*$/u, "")
+    .trim();
+  if (!base) base = "문제풀이";
+  return `${base} · ${cur}/${total}문항`;
+}
+
+/**
+ * Checks whether an active session's questions still exist in the active eligible content pool (REQ §11).
+ */
+function inspectActiveSessionHealth(session, eligibleQuestions) {
+  if (!session || !Array.isArray(session.question_ids) || session.question_ids.length === 0) {
+    return { status: "none", missingCount: 0 };
+  }
+  const eligibleSet = new Set((eligibleQuestions || []).map((q) => q.id));
+  const missingCount = session.question_ids.filter((id) => !eligibleSet.has(id)).length;
+  if (missingCount === 0) return { status: "ok", missingCount: 0 };
+  if (missingCount < session.question_ids.length) return { status: "partial", missingCount };
+  return { status: "orphaned", missingCount };
+}
+
 // ---------------------------------------------------------------------------
-// Cert Switcher Bottom Sheet & Global 200ms Debounced Search
+// Cert Switcher Bottom Sheet & Debounced Global Search
 // ---------------------------------------------------------------------------
 
 function openCertSwitcherSheet() {
@@ -761,22 +1103,20 @@ function openCertSwitcherSheet() {
       : certs
           .map((c) => {
             const isActive = activeCert && activeCert.cert_id === c.cert_id;
-            const data = getCertPinnedAndWrongData(c.cert_id);
+            const data = getCertStudyData(c.cert_id);
             return `
               <button class="cert-sheet-item ${isActive ? "active" : ""}" type="button" data-select-cert="${escapeHtml(
-              c.cert_id
-            )}">
+                c.cert_id
+              )}">
                 <span class="cert-dropdown-icon" style="background:color-mix(in srgb, ${escapeHtml(
                   c.accent_color
-                )} 14%, #fff);color:${escapeHtml(c.accent_color)};">
+                )} 15%, var(--surface));color:${escapeHtml(c.accent_color)};">
                   ${renderCertIconHtml(c.icon, "ico-sm")}
                 </span>
                 <span style="flex:1;min-width:0;">
-                  <div style="font-weight:800;font-size:0.95rem;">${escapeHtml(c.name)}</div>
-                  <div class="muted" style="font-size:0.78rem;">
-                    개념 ${data.examConcepts.length} · 문항 ${data.eligible.length} · ${escapeHtml(
-              STUDY_TYPE_LABELS[c.study_type] || c.study_type
-            )}
+                  <div style="font-weight:800;font-size:0.94rem;">${escapeHtml(c.name)}</div>
+                  <div class="muted" style="font-size:0.77rem;">
+                    개념 ${data.examConcepts.length} · 문항 ${data.eligible.length}
                   </div>
                 </span>
                 <span class="cert-color-dot" style="background:${escapeHtml(c.accent_color)};"></span>
@@ -787,16 +1127,16 @@ function openCertSwitcherSheet() {
 
   els.certSheetBody.innerHTML = `
     ${itemsHtml}
-    <button id="btn-sheet-add-zip" class="btn btn-primary btn-block" type="button" style="margin-top:8px;">
+    <button id="btn-sheet-import-zip" class="btn btn-primary btn-block" type="button" style="margin-top:8px;">
       ${svgIcon("plus", "ico-sm")}
-      <span>내 기기에서 새 자격증 ZIP 추가</span>
+      <span>새 자격증 ZIP 팩 불러오기</span>
     </button>
   `;
 
   for (const btn of els.certSheetBody.querySelectorAll("[data-select-cert]")) {
     btn.addEventListener("click", () => switchActiveCert(btn.dataset.selectCert));
   }
-  document.getElementById("btn-sheet-add-zip")?.addEventListener("click", () => {
+  document.getElementById("btn-sheet-import-zip")?.addEventListener("click", () => {
     els.globalZipInput?.click();
   });
 
@@ -811,90 +1151,65 @@ function renderGlobalSearchResults(queryText) {
   }
   const qNorm = String(queryText || "").trim().toLowerCase();
   if (!qNorm) {
-    els.globalSearchResults.innerHTML = `<p class="helper-text">검색어를 입력하면 <strong>${escapeHtml(
-      activeCert.short_name
-    )}</strong>의 개념과 문제를 빠르게 찾습니다.</p>`;
+    els.globalSearchResults.innerHTML = `<p class="helper-text">검색어를 입력하면 현재 자격증의 개념과 문제를 빠르게 찾습니다.</p>`;
     return;
   }
 
-  const data = getCertPinnedAndWrongData(activeCert.cert_id);
-  const notesMap = state.conceptState.notes || {};
-
+  const data = getCertStudyData(activeCert.cert_id);
   const matchedConcepts = data.examConcepts
-    .filter((c) => {
-      const hay = [
-        c.title,
-        c.partLabel,
-        c.chapterTitle,
-        c.shortSummary,
-        c.detail,
-        c.pitfalls,
-        c.memoryTip,
-        notesMap[c.conceptId]?.memo || "",
-      ]
+    .filter((c) =>
+      [c.title, c.chapterTitle, c.partLabel, c.shortSummary, c.detail, c.memoryTip]
         .join(" ")
-        .toLowerCase();
-      return hay.includes(qNorm);
-    })
-    .slice(0, 18);
+        .toLowerCase()
+        .includes(qNorm)
+    )
+    .slice(0, 14);
 
   const matchedQuestions = data.eligible
-    .filter((q) => {
-      const hay = [
-        q.id,
-        q.stem,
-        q.stimulus_box || "",
-        ...(q.choices || []).map((ch) => ch.text),
-        q.explanation?.core || "",
-        q.explanation?.memory_tip || "",
-      ]
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(qNorm);
-    })
-    .slice(0, 15);
+    .filter((q) =>
+      [q.id, q.stem, q.stimulus_box || "", q.explanation?.core || ""].join(" ").toLowerCase().includes(qNorm)
+    )
+    .slice(0, 14);
 
   if (matchedConcepts.length === 0 && matchedQuestions.length === 0) {
-    els.globalSearchResults.innerHTML = `<p class="helper-text">'${escapeHtml(
-      queryText
-    )}'에 일치하는 개념이나 문제가 없습니다.</p>`;
+    els.globalSearchResults.innerHTML = `<p class="helper-text">'${escapeHtml(queryText)}' 검색 결과가 없습니다.</p>`;
     return;
   }
 
-  let html = "";
-  if (matchedConcepts.length > 0) {
-    html += `<div class="section-heading" style="margin-top:4px;">개념 (${matchedConcepts.length})</div>`;
-    html += matchedConcepts
-      .map(
-        (c) => `
-          <button class="search-result-row" type="button" data-search-cid="${escapeHtml(c.conceptId)}">
-            <div style="font-weight:800;font-size:0.9rem;">${escapeHtml(c.title)}</div>
-            <div class="muted" style="font-size:0.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-              ${escapeHtml(c.partLabel)} · ${escapeHtml(c.shortSummary)}
-            </div>
-          </button>
-        `
-      )
-      .join("");
-  }
-
-  if (matchedQuestions.length > 0) {
-    html += `<div class="section-heading">문제 (${matchedQuestions.length})</div>`;
-    html += matchedQuestions
-      .map(
-        (q) => `
-          <button class="search-result-row" type="button" data-search-qid="${escapeHtml(q.id)}">
-            <div style="font-weight:700;font-size:0.88rem;">${escapeHtml(q.id)}</div>
-            <div class="muted" style="font-size:0.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-              ${escapeHtml(q.stem)}
-            </div>
-          </button>
-        `
-      )
-      .join("");
-  }
-
-  els.globalSearchResults.innerHTML = html;
+  els.globalSearchResults.innerHTML = `
+    ${
+      matchedConcepts.length > 0
+        ? `<div class="section-heading" style="margin:2px 0 6px;">개념 (${matchedConcepts.length})</div>
+          ${matchedConcepts
+            .map(
+              (c) => `
+                <button class="search-result-row" type="button" data-search-cid="${escapeHtml(c.conceptId)}">
+                  <div style="font-size:0.74rem;font-weight:700;color:var(--primary);">${escapeHtml(c.partLabel)}</div>
+                  <div style="font-weight:800;font-size:0.9rem;">${escapeHtml(c.title)}</div>
+                </button>
+              `
+            )
+            .join("")}`
+        : ""
+    }
+    ${
+      matchedQuestions.length > 0
+        ? `<div class="section-heading" style="margin:10px 0 6px;">문제 (${matchedQuestions.length})</div>
+          ${matchedQuestions
+            .map(
+              (q) => `
+                <button class="search-result-row" type="button" data-search-qid="${escapeHtml(q.id)}">
+                  <div style="font-size:0.74rem;font-weight:700;color:var(--warning);">${escapeHtml(q.id)}</div>
+                  <div style="font-weight:700;font-size:0.88rem;">${escapeHtml(
+                    q.stem.length > 68 ? q.stem.slice(0, 66) + "…" : q.stem
+                  )}</div>
+                </button>
+              `
+            )
+            .join("")}`
+        : ""
+    }
+  `;
 
   for (const btn of els.globalSearchResults.querySelectorAll("[data-search-cid]")) {
     btn.addEventListener("click", () => {
@@ -905,9 +1220,10 @@ function renderGlobalSearchResults(queryText) {
   for (const btn of els.globalSearchResults.querySelectorAll("[data-search-qid]")) {
     btn.addEventListener("click", () => {
       closeModal("search-modal");
-      startSession([btn.dataset.searchQid], `${activeCert.short_name} 검색 문제`, {
+      startSession([btn.dataset.searchQid], "검색 문제 풀이", {
         examId: activeCert.cert_id,
         quizMode: "instant",
+        shortLabel: "검색 문제",
       });
     });
   }
@@ -925,21 +1241,58 @@ function openSearchModal() {
 }
 
 // ---------------------------------------------------------------------------
-// Fullscreen Zoom Viewer (100% / 150% / 200% + Scroll)
+// Interactive Fullscreen Zoom Viewer (Pinch / Drag / Double-Tap / Fit / Vector SVG) (REQ §19)
 // ---------------------------------------------------------------------------
 
-function setZoomScale(scale) {
-  state.zoomScale = scale;
-  if (els.imageZoomInner) {
-    els.imageZoomInner.style.width = `${scale}%`;
+function clampZoom(scale) {
+  return Math.max(1, Math.min(4, scale));
+}
+
+function applyZoomTransform(animate = true) {
+  if (!els.imageZoomInner) return;
+  const z = state.zoom;
+  if (z.scale <= 1.01) {
+    z.scale = 1;
+    z.x = 0;
+    z.y = 0;
+  } else {
+    const stageRect = els.imageZoomStage?.getBoundingClientRect();
+    const maxPanX = stageRect ? (stageRect.width * (z.scale - 1)) * 0.6 : 240;
+    const maxPanY = stageRect ? (stageRect.height * (z.scale - 1)) * 0.6 : 240;
+    z.x = Math.max(-maxPanX, Math.min(maxPanX, z.x));
+    z.y = Math.max(-maxPanY, Math.min(maxPanY, z.y));
   }
+  els.imageZoomInner.classList.toggle("dragging", !animate);
+  els.imageZoomInner.style.transform = `translate3d(${z.x}px, ${z.y}px, 0) scale(${z.scale})`;
+
+  const pct = Math.round(z.scale * 100);
   for (const btn of els.imageModal.querySelectorAll("[data-zoom-scale]")) {
-    btn.classList.toggle("active", Number(btn.dataset.zoomScale) === scale);
+    const target = Number(btn.dataset.zoomScale);
+    btn.classList.toggle("active", Math.abs(pct - target) <= 12);
   }
 }
 
+function resetZoomTransform() {
+  state.zoom.scale = 1;
+  state.zoom.x = 0;
+  state.zoom.y = 0;
+  state.zoom.pointers.clear();
+  state.zoom.isDragging = false;
+  applyZoomTransform(false);
+}
+
+function setZoomScale(scalePct) {
+  state.zoom.scale = clampZoom(scalePct / 100);
+  if (state.zoom.scale <= 1) {
+    state.zoom.x = 0;
+    state.zoom.y = 0;
+  }
+  applyZoomTransform(true);
+}
+
 function openImageZoomViewer({ src = null, svgHtml = null, caption = "자료 확대", alt = "" }) {
-  setZoomScale(100);
+  state.zoom.returnScrollY = window.scrollY;
+  resetZoomTransform();
   els.imageModalCaption.textContent = caption || "자료 확대";
   if (svgHtml) {
     els.imageModalImg.classList.add("hidden");
@@ -952,20 +1305,87 @@ function openImageZoomViewer({ src = null, svgHtml = null, caption = "자료 확
     els.imageModalImg.alt = alt || caption || "";
     els.imageModalImg.classList.remove("hidden");
   }
-  if (alt) {
+  if (alt && alt !== caption) {
     els.imageModalAlt.textContent = alt;
     els.imageModalAlt.classList.remove("hidden");
   } else {
     els.imageModalAlt.classList.add("hidden");
   }
   openModal("image-modal");
-  if (els.imageZoomStage) {
-    els.imageZoomStage.scrollTo({ top: 0, left: 0 });
-  }
+  applyZoomTransform(false);
+}
+
+function wireInteractiveZoomGestures() {
+  const stage = els.imageZoomStage;
+  if (!stage) return;
+
+  const getDistance = (p1, p2) => Math.hypot(p1.x - p2.x, p1.y - p2.y);
+
+  stage.addEventListener("pointerdown", (e) => {
+    stage.setPointerCapture?.(e.pointerId);
+    state.zoom.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (state.zoom.pointers.size === 2) {
+      const [p1, p2] = Array.from(state.zoom.pointers.values());
+      state.zoom.pinchStartDist = Math.max(1, getDistance(p1, p2));
+      state.zoom.pinchStartScale = state.zoom.scale;
+      state.zoom.isDragging = false;
+    } else if (state.zoom.pointers.size === 1) {
+      // Double-tap detection
+      const now = Date.now();
+      if (now - state.zoom.lastTapAt < 280) {
+        state.zoom.lastTapAt = 0;
+        if (state.zoom.scale > 1.15) {
+          state.zoom.scale = 1;
+          state.zoom.x = 0;
+          state.zoom.y = 0;
+        } else {
+          state.zoom.scale = 2.2;
+        }
+        applyZoomTransform(true);
+        return;
+      }
+      state.zoom.lastTapAt = now;
+      state.zoom.isDragging = true;
+      state.zoom.dragStartX = e.clientX;
+      state.zoom.dragStartY = e.clientY;
+      state.zoom.dragOriginX = state.zoom.x;
+      state.zoom.dragOriginY = state.zoom.y;
+    }
+  });
+
+  stage.addEventListener("pointermove", (e) => {
+    if (!state.zoom.pointers.has(e.pointerId)) return;
+    state.zoom.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (state.zoom.pointers.size === 2) {
+      const [p1, p2] = Array.from(state.zoom.pointers.values());
+      const dist = getDistance(p1, p2);
+      state.zoom.scale = clampZoom((dist / state.zoom.pinchStartDist) * state.zoom.pinchStartScale);
+      applyZoomTransform(false);
+    } else if (state.zoom.pointers.size === 1 && state.zoom.isDragging && state.zoom.scale > 1.02) {
+      state.zoom.x = state.zoom.dragOriginX + (e.clientX - state.zoom.dragStartX);
+      state.zoom.y = state.zoom.dragOriginY + (e.clientY - state.zoom.dragStartY);
+      applyZoomTransform(false);
+    }
+  });
+
+  const endPointer = (e) => {
+    state.zoom.pointers.delete(e.pointerId);
+    if (state.zoom.pointers.size < 2) {
+      state.zoom.pinchStartDist = 0;
+    }
+    if (state.zoom.pointers.size === 0) {
+      state.zoom.isDragging = false;
+      applyZoomTransform(true);
+    }
+  };
+  stage.addEventListener("pointerup", endPointer);
+  stage.addEventListener("pointercancel", endPointer);
 }
 
 // ---------------------------------------------------------------------------
-// 1. HOME TAB (Active Cert Stats + 4 Quick Entry Cards)
+// 1. HOME TAB (Accurate Scoped Stats + Clean Resume + 4 Quick Entries) (REQ §10, §11)
 // ---------------------------------------------------------------------------
 
 function renderHomeView() {
@@ -978,19 +1398,44 @@ function renderHomeView() {
 
   const certId = activeCert.cert_id;
   const stats = computeStudyStats(state.snapshot, certId);
-  const data = getCertPinnedAndWrongData(certId);
+  const data = getCertStudyData(certId);
   const activeSession = state.snapshot.settings.active_session;
-  const hasResume =
-    activeSession &&
-    activeSession.question_ids?.length > 0 &&
-    (!activeSession.exam_id || activeSession.exam_id === certId);
+  const belongsToCert =
+    activeSession && (!activeSession.exam_id || activeSession.exam_id === certId);
+  const sessionHealth = belongsToCert
+    ? inspectActiveSessionHealth(activeSession, data.eligible)
+    : { status: "none", missingCount: 0 };
 
   const locked = isExamLocked(certId);
+  const accuracyText = stats.denom > 0 && stats.accuracy !== null ? `${stats.accuracy}%` : "미집계";
+
+  let resumeHtml = "";
+  if (sessionHealth.status === "ok" || sessionHealth.status === "partial") {
+    resumeHtml = `
+      <div class="resume-card">
+        <div class="resume-card-info">
+          <div class="resume-card-eyebrow">진행 중인 퀴즈</div>
+          <div class="resume-card-title">${escapeHtml(formatConciseSessionLabel(activeSession))}</div>
+        </div>
+        <button id="btn-home-resume" class="btn btn-primary btn-sm" type="button">계속하기</button>
+      </div>
+    `;
+  } else if (sessionHealth.status === "orphaned") {
+    resumeHtml = `
+      <div class="banner warn" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="min-width:0;font-size:0.83rem;">
+          이전 콘텐츠 팩의 진행 중 퀴즈(${activeSession.question_ids.length}문항)가 남아 있습니다. 기존 풀이 기록은 보존됩니다.
+        </div>
+        <button id="btn-dismiss-orphan-session" class="btn btn-secondary btn-xs" type="button">정리</button>
+      </div>
+    `;
+  }
 
   els.main.innerHTML = `
+    ${renderSnapshotSyncErrorBannerHtml()}
     ${
       locked
-        ? `<div class="banner danger">PC 중지 목록 대조 전까지 출제가 잠금되어 있습니다. 우측 상단 <strong>팩 관리</strong>에서 확인해 주세요.</div>`
+        ? `<div class="banner danger">PC 중지 목록 대조 전까지 출제가 잠금되어 있습니다. 하단 <strong>설정</strong>에서 확인해 주세요.</div>`
         : ""
     }
 
@@ -1005,23 +1450,27 @@ function renderHomeView() {
         <span class="home-cert-badge">${escapeHtml(STUDY_TYPE_LABELS[activeCert.study_type] || "")}</span>
       </div>
 
-      <div class="home-kpi-row">
+      <div class="home-kpi-grid-4">
         <div class="home-kpi-box">
           <div class="home-kpi-val accent">${stats.solvedEligible}</div>
           <div class="home-kpi-lbl">풀이 완료</div>
         </div>
         <div class="home-kpi-box">
-          <div class="home-kpi-val">${stats.accuracy !== null ? `${stats.accuracy}%` : "-"}</div>
+          <div class="home-kpi-val">${accuracyText}</div>
           <div class="home-kpi-lbl">정답률</div>
         </div>
         <div class="home-kpi-box">
-          <div class="home-kpi-val">${data.totalSummaryCount}</div>
-          <div class="home-kpi-lbl">암기 요약</div>
+          <div class="home-kpi-val ${data.wrongRows.length > 0 ? "danger" : ""}">${data.wrongRows.length}</div>
+          <div class="home-kpi-lbl">오답노트</div>
+        </div>
+        <div class="home-kpi-box">
+          <div class="home-kpi-val">${data.manualSummaryCount}</div>
+          <div class="home-kpi-lbl">암기요약</div>
         </div>
       </div>
 
       <div class="hero-progress-meta" style="margin-bottom:5px;">
-        <span>전체 학습 진도</span>
+        <span>전체 학습 진도 (${stats.solvedEligible}/${stats.eligibleCount}문항)</span>
         <strong>${stats.progressPct}%</strong>
       </div>
       <div class="progress-bar" style="margin-bottom:0;">
@@ -1029,21 +1478,7 @@ function renderHomeView() {
       </div>
     </section>
 
-    ${
-      hasResume
-        ? `
-          <div class="resume-card">
-            <div style="min-width:0;">
-              <div style="font-size:0.75rem;font-weight:800;color:var(--primary);">진행 중인 퀴즈</div>
-              <div style="font-size:0.9rem;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                ${escapeHtml(activeSession.mode_label)} (${activeSession.current_index + 1} / ${activeSession.question_ids.length})
-              </div>
-            </div>
-            <button id="btn-home-resume" class="btn btn-primary btn-sm" type="button">이어서 풀기</button>
-          </div>
-        `
-        : ""
-    }
+    ${resumeHtml}
 
     <div class="quick-entry-grid">
       <button id="btn-quick-mock" class="quick-entry-card accent-card" type="button" ${
@@ -1051,65 +1486,82 @@ function renderHomeView() {
       }>
         <span class="quick-entry-ico" aria-hidden="true">${svgIcon("shuffle")}</span>
         <span>
-          <div class="quick-entry-title">랜덤 모의고사</div>
-          <div class="quick-entry-sub">전 범위 일괄 채점</div>
+          <div class="quick-entry-title">실전 모의고사</div>
+          <div class="quick-entry-sub">${
+            certId === "kh-advanced" ? "50문항 · 100점 등급 채점" : `전 범위 ${data.eligible.length}문항`
+          }</div>
         </span>
       </button>
 
-      <button id="btn-quick-concepts" class="quick-entry-card" type="button">
-        <span class="quick-entry-ico" aria-hidden="true">${svgIcon("book-open")}</span>
-        <span>
-          <div class="quick-entry-title">개념 파트 보기</div>
-          <div class="quick-entry-sub">${data.examConcepts.length}개 핵심 개념</div>
-        </span>
-      </button>
-
-      <button id="btn-quick-quiz-hub" class="quick-entry-card" type="button">
+      <button id="btn-quick-part-quiz" class="quick-entry-card" type="button">
         <span class="quick-entry-ico" aria-hidden="true">${svgIcon("clipboard-check")}</span>
         <span>
-          <div class="quick-entry-title">퀴즈 모드 선택</div>
-          <div class="quick-entry-sub">모의 · 기출 · 파트별</div>
+          <div class="quick-entry-title">파트별 문제풀이</div>
+          <div class="quick-entry-sub">9개 파트 선택 집중 풀이</div>
+        </span>
+      </button>
+
+      <button id="btn-quick-wrong" class="quick-entry-card" type="button">
+        <span class="quick-entry-ico" aria-hidden="true" style="background:var(--danger-bg);color:var(--danger);">${svgIcon("refresh")}</span>
+        <span>
+          <div class="quick-entry-title">오답노트</div>
+          <div class="quick-entry-sub">오답 ${data.wrongRows.length}문항 복습</div>
         </span>
       </button>
 
       <button id="btn-quick-summary" class="quick-entry-card" type="button">
         <span class="quick-entry-ico" aria-hidden="true">${svgIcon("pin")}</span>
         <span>
-          <div class="quick-entry-title">내 암기 요약본</div>
-          <div class="quick-entry-sub">요약 ${data.totalSummaryCount}건 · PDF</div>
+          <div class="quick-entry-title">암기 요약본</div>
+          <div class="quick-entry-sub">직접 담은 ${data.manualSummaryCount}건 · PDF</div>
         </span>
       </button>
     </div>
   `;
 
+  bindSnapshotSyncRetryButton();
+
   document.getElementById("btn-home-resume")?.addEventListener("click", () => {
-    openQuizSession(activeSession);
+    resumeActiveQuizFromLatest().catch(() => {});
+  });
+
+  document.getElementById("btn-dismiss-orphan-session")?.addEventListener("click", async () => {
+    if (!activeSession?.session_id) return;
+    const clearRes = await clearActiveSessionAtomic({
+      expectedSessionId: activeSession.session_id,
+      expectedSessionVersion: activeSession.session_version ?? null,
+    });
+    if (clearRes.status === "conflict") {
+      showToast(clearRes.reason || "다른 탭에서 새 퀴즈가 시작되어 정리를 중단했습니다.");
+      await refreshSnapshot();
+      render();
+      return;
+    }
+    state.snapshot.settings.active_session = null;
+    notifyDbChanged("session_finish");
+    showToast("이전 콘텐츠 팩의 진행 중 세션을 정리했습니다. 풀이 기록은 유지됩니다.");
+    render();
   });
 
   document.getElementById("btn-quick-mock")?.addEventListener("click", () => {
-    const count = Math.min(data.eligible.length, state.quizForm.mockCount || 20);
-    const ids = [...data.eligible]
-      .sort(() => Math.random() - 0.5)
-      .slice(0, count)
-      .map((q) => q.id);
-    startSession(ids, `${activeCert.short_name} 랜덤 모의고사 (${ids.length}문항)`, {
-      examId: certId,
-      quizMode: "mock",
-    });
+    startRealisticMockExam(certId, data.eligible);
   });
 
-  document.getElementById("btn-quick-concepts")?.addEventListener("click", () => {
-    state.conceptNav = { level: "parts", partKey: null, chapterKey: null, conceptId: null, revealedCloze: new Set() };
-    state.conceptReturnContext = null;
-    setTab("concepts");
+  document.getElementById("btn-quick-part-quiz")?.addEventListener("click", () => {
+    state.quizSubView = "hub";
+    setTab("study");
   });
 
-  document.getElementById("btn-quick-quiz-hub")?.addEventListener("click", () => setTab("study"));
+  document.getElementById("btn-quick-wrong")?.addEventListener("click", () => {
+    state.quizSubView = "wrong_note";
+    setTab("study");
+  });
+
   document.getElementById("btn-quick-summary")?.addEventListener("click", () => setTab("summary"));
 }
 
 // ---------------------------------------------------------------------------
-// 2. CONCEPTS TAB (3-Level Drilldown + Lazy Render + Cert-Specific Templates)
+// 2. CONCEPTS TAB (Canonical 9 Parts -> 45 Chapters -> Continuous Single-Scroll Chapter!) (REQ §7, §8)
 // ---------------------------------------------------------------------------
 
 function openConceptDetailById(conceptId, returnContext = null) {
@@ -1123,16 +1575,16 @@ function openConceptDetailById(conceptId, returnContext = null) {
   state.conceptReturnContext = returnContext;
   state.conceptNav = {
     level: "detail",
-    partKey: target.partLabel || target.unitTitle || target.unitId || "기본 파트",
-    chapterKey: target.chapterId || target.chapterTitle || target.conceptId,
-    conceptId: target.conceptId,
+    partKey: target.partKey || target.unitId || target.partLabel || "기본 파트",
+    chapterKey: target.chapterCode || target.chapterId || target.chapterTitle || target.conceptId,
+    focusConceptId: target.conceptId,
     revealedCloze: new Set(),
   };
   state.conceptState.lastConceptId = target.conceptId;
   state.conceptState.lastExamId = target.examId;
   persistConceptState().catch(() => {});
 
-  setTab("concepts", { keepPrevTab: returnContext?.fromTab === "quiz" });
+  setTab("concepts", { keepPrevTab: Boolean(returnContext), preserveScroll: true });
 }
 
 async function renderMediaListHtml(mediaList, packId, packVersion) {
@@ -1145,12 +1597,14 @@ async function renderMediaListHtml(mediaList, packId, packVersion) {
       parts.push(`<div class="banner warn">시각 자료 누락: ${escapeHtml(m.alt || m.path)}</div>`);
       continue;
     }
+    const isSvg = m.path.toLowerCase().endsWith(".svg") || blob.type.includes("svg");
     const url = URL.createObjectURL(blob);
     state.objectUrls.push(url);
     parts.push(`
       <figure class="media-figure">
         <img src="${url}" alt="${escapeHtml(m.alt || m.caption || "시각 자료")}" loading="lazy"
           data-zoom-src="${url}"
+          data-zoom-asset-key="${isSvg ? escapeHtml(assetKey) : ""}"
           data-zoom-cap="${escapeHtml(m.caption || m.alt || "자료 확대")}"
           data-zoom-alt="${escapeHtml(m.alt || "")}" />
         ${m.caption ? `<figcaption class="media-caption">${escapeHtml(m.caption)}</figcaption>` : ""}
@@ -1158,6 +1612,19 @@ async function renderMediaListHtml(mediaList, packId, packVersion) {
     `);
   }
   return parts.join("");
+}
+
+async function bindZoomTriggers(container) {
+  for (const img of container.querySelectorAll("[data-zoom-src]")) {
+    img.addEventListener("click", () => {
+      // Strictly render both raster photos AND SVGs via isolated <img> context (zero raw SVG DOM injection; Codex §150 #4)
+      openImageZoomViewer({
+        src: img.dataset.zoomSrc,
+        caption: img.dataset.zoomCap,
+        alt: img.dataset.zoomAlt,
+      });
+    });
+  }
 }
 
 async function renderConceptsView() {
@@ -1170,7 +1637,7 @@ async function renderConceptsView() {
   }
 
   const certId = activeCert.cert_id;
-  const data = getCertPinnedAndWrongData(certId);
+  const data = getCertStudyData(certId);
   const parts = buildPartChapterTree(data.examConcepts);
   const notesMap = state.conceptState.notes || {};
 
@@ -1178,7 +1645,7 @@ async function renderConceptsView() {
     els.main.innerHTML = `
       <div class="card">
         <h2 class="card-title">${escapeHtml(activeCert.short_name)} 개념 자료가 없습니다</h2>
-        <p class="helper-text">이 자격증 팩에 기본서 개념(<code>raw/textbooks/*.json</code> 또는 <code>concepts.json</code>)이 포함되어 있지 않습니다.</p>
+        <p class="helper-text">이 자격증 팩에 기본서 개념이 포함되어 있지 않습니다. 설정 탭에서 통합 ZIP 팩을 불러와 주세요.</p>
         <button id="btn-concepts-add-zip" class="btn btn-primary btn-block" type="button">ZIP 팩 불러오기</button>
       </div>
     `;
@@ -1186,16 +1653,16 @@ async function renderConceptsView() {
     return;
   }
 
-  // LEVEL 1: PART LIST
+  // LEVEL 1: PART LIST (Strictly 9 Canonical Parts for kh-advanced)
   if (state.conceptNav.level === "parts") {
     els.main.innerHTML = `
-      <div class="section-heading" style="margin-top:2px;">${escapeHtml(activeCert.short_name)} · 파트 선택 (${parts.length})</div>
+      <div class="section-heading" style="margin-top:2px;">${escapeHtml(activeCert.short_name)} · 파트 선택 (${parts.length}개 파트)</div>
       ${parts
         .map((p, idx) => {
           const pct = p.conceptCount > 0 ? Math.round((p.doneCount / p.conceptCount) * 100) : 0;
           return `
             <button class="drill-list-card" type="button" data-open-part="${escapeHtml(p.partKey)}">
-              <span class="drill-num-badge">P${idx + 1}</span>
+              <span class="drill-num-badge">P${String(idx + 1).padStart(2, "0")}</span>
               <span style="flex:1;min-width:0;">
                 <div class="drill-list-title">${escapeHtml(p.partTitle)}</div>
                 <div class="drill-list-sub">
@@ -1214,7 +1681,8 @@ async function renderConceptsView() {
         state.conceptNav.level = "chapters";
         state.conceptNav.partKey = btn.dataset.openPart;
         state.conceptNav.chapterKey = null;
-        state.conceptNav.conceptId = null;
+        state.conceptNav.focusConceptId = null;
+        pushSubHistory();
         render();
         window.scrollTo({ top: 0, behavior: "instant" });
       });
@@ -1235,16 +1703,17 @@ async function renderConceptsView() {
       <div class="section-heading" style="margin-top:4px;">${escapeHtml(partObj.partTitle)} (${partObj.chapterList.length}개 챕터)</div>
       ${partObj.chapterList
         .map((ch, idx) => {
-          const pinnedCount = ch.concepts.filter(
-            (c) => notesMap[c.conceptId]?.pinned || notesMap[c.conceptId]?.favorite
-          ).length;
+          const pinnedCount = ch.concepts.filter((c) => isConceptInManualSummary(notesMap[c.conceptId])).length;
+          const doneCount = ch.concepts.filter((c) => notesMap[c.conceptId]?.completed).length;
           return `
             <button class="drill-list-card" type="button" data-open-chapter="${escapeHtml(ch.chapterKey)}">
               <span class="drill-num-badge">${String(idx + 1).padStart(2, "0")}</span>
               <span style="flex:1;min-width:0;">
                 <div class="drill-list-title">${escapeHtml(ch.chapterTitle)}</div>
                 <div class="drill-list-sub">
-                  핵심 개념 ${ch.concepts.length}개${pinnedCount > 0 ? ` · 요약 담김 ${pinnedCount}` : ""}
+                  핵심 개념 ${ch.concepts.length}개${doneCount === ch.concepts.length ? " · 학습 완료" : ""}${
+                    pinnedCount > 0 ? ` · 요약 담김 ${pinnedCount}` : ""
+                  }
                 </div>
               </span>
               <span class="cert-chevron" aria-hidden="true">${CHEVRON_RIGHT_SVG}</span>
@@ -1268,8 +1737,9 @@ async function renderConceptsView() {
         state.conceptNav.level = "detail";
         state.conceptNav.partKey = partObj.partKey;
         state.conceptNav.chapterKey = ch.chapterKey;
-        state.conceptNav.conceptId = ch.concepts[0].conceptId;
+        state.conceptNav.focusConceptId = null;
         state.conceptNav.revealedCloze = new Set();
+        pushSubHistory();
         render();
         window.scrollTo({ top: 0, behavior: "instant" });
       });
@@ -1277,313 +1747,675 @@ async function renderConceptsView() {
     return;
   }
 
-  // LEVEL 3: CONCEPT DETAIL (Lazy-renders single active concept + study_type template)
-  const concept =
-    data.catalog.conceptMap.get(state.conceptNav.conceptId) || data.examConcepts[0];
-  if (!concept) {
+  // LEVEL 3: CONTINUOUS SINGLE-SCROLL CHAPTER VIEW (NO INTERNAL SUB-TABS! REQ §8)
+  const partObj = parts.find((p) => p.partKey === state.conceptNav.partKey) || parts[0];
+  const chapterObj =
+    partObj.chapterList.find((ch) => ch.chapterKey === state.conceptNav.chapterKey) ||
+    partObj.chapterList[0];
+
+  if (!chapterObj || chapterObj.concepts.length === 0) {
     state.conceptNav.level = "parts";
     render();
     return;
   }
 
-  const partObj =
-    parts.find((p) => p.partKey === (state.conceptNav.partKey || concept.partLabel)) ||
-    parts.find((p) => p.chapterList.some((ch) => ch.concepts.some((c) => c.conceptId === concept.conceptId))) ||
-    parts[0];
-  const chapterObj =
-    partObj.chapterList.find((ch) => ch.concepts.some((c) => c.conceptId === concept.conceptId)) ||
-    partObj.chapterList[0];
+  const flatChapters = getAllChaptersFlat(parts);
+  const curFlatIdx = flatChapters.findIndex(
+    (x) => x.part.partKey === partObj.partKey && x.chapter.chapterKey === chapterObj.chapterKey
+  );
+  const prevFlat = curFlatIdx > 0 ? flatChapters[curFlatIdx - 1] : null;
+  const nextFlat =
+    curFlatIdx >= 0 && curFlatIdx + 1 < flatChapters.length ? flatChapters[curFlatIdx + 1] : null;
 
-  const note = notesMap[concept.conceptId] || {};
-  const isPinned = Boolean(note.pinned || note.favorite);
-  const fromQuiz = state.conceptReturnContext?.fromTab === "quiz" && Boolean(state.quiz);
+  const retCtx = state.conceptReturnContext;
+  const backLabel = retCtx
+    ? retCtx.fromTab === "study" && retCtx.quizSubView === "wrong_note"
+      ? "오답노트로 돌아가기"
+      : retCtx.fromTab === "study" && retCtx.quizSubView === "bookmarks"
+      ? "북마크로 돌아가기"
+      : "문제로 돌아가기"
+    : "챕터 목록";
 
-  const studyType = activeCert.study_type || concept.studyType || "timeline_flow";
+  const studyType = activeCert.study_type || "timeline_flow";
   const sectionLabels =
     studyType === "ox_compare"
-      ? { s1: "핵심 규정", s2: "그림 · 혼동 O/X 대비 카드", s3: "함정 · 두문자" }
+      ? { s1: "핵심 규정 및 설명", s2: "관련 그림 · 혼동 O/X 대비", s3: "함정 · 암기 팁" }
       : studyType === "formula_spec"
-      ? { s1: "핵심 원리", s2: "도판 · 공식 카드 · 수치 빈칸 가리기", s3: "단위 · 계산 함정" }
-      : { s1: "핵심 흐름", s2: "사진 · 도판 · 비교표", s3: "함정 · 암기 팁" };
+      ? { s1: "핵심 원리 및 설명", s2: "관련 도판 · 공식 · 수치", s3: "단위 · 계산 함정" }
+      : { s1: "핵심 흐름 및 설명", s2: "관련 사진 · 도판 · 연표 · 비교표", s3: "함정 및 암기 팁" };
 
-  // Lazy load media blobs ONLY for this active concept
-  const mediaHtml = await renderMediaListHtml(
-    concept.media,
-    concept._pack_id,
-    concept._pack_version
-  );
-  const visualHtml = renderConceptVisualHtml(concept, {
-    revealedCloze: state.conceptNav.revealedCloze,
-  });
+  // Render all concepts of this chapter continuously
+  const conceptBlocksHtml = [];
+  for (const concept of chapterObj.concepts) {
+    const note = notesMap[concept.conceptId] || {};
+    const isPinned = isConceptInManualSummary(note);
+    const mediaHtml = await renderMediaListHtml(
+      concept.media,
+      concept._pack_id,
+      concept._pack_version
+    );
+    const visualHtml = renderConceptVisualHtml(concept, {
+      revealedCloze: state.conceptNav.revealedCloze,
+    });
 
-  const sectionPillsHtml =
-    chapterObj.concepts.length > 1
-      ? `
-        <div class="section-pill-row" role="tablist" aria-label="챕터 세부 개념">
-          ${chapterObj.concepts
-            .map(
-              (sc, i) => `
-                <button class="section-pill-btn ${
-                  sc.conceptId === concept.conceptId ? "active" : ""
-                }" type="button" data-switch-section="${escapeHtml(sc.conceptId)}">
-                  ${i + 1}. ${escapeHtml(sc.title.length > 20 ? sc.title.slice(0, 20) + "…" : sc.title)}
-                </button>
-              `
-            )
-            .join("")}
-        </div>
-      `
-      : "";
-
-  const photoCredits = (concept.media || []).filter((m) => m && m.author);
-  const photoRefHtml = photoCredits
-    .map(
-      (m) => `
-        <p style="margin:6px 0;font-size:0.8rem;">
-          <strong>사진 출처</strong> — ${escapeHtml(m.caption || m.alt || m.path)}<br/>
-          <span class="muted">${escapeHtml(m.author)}${m.license ? ` · ${escapeHtml(m.license)}` : ""}</span>
-        </p>
-      `
-    )
-    .join("");
-  const totalRefCount = (concept.references || []).length + photoCredits.length;
-  const refHtml =
-    (concept.references || [])
+    const photoCredits = (concept.media || []).filter((m) => m && m.author);
+    const photoRefHtml = photoCredits
       .map(
-        (r) => `
-          <p style="margin:6px 0;font-size:0.82rem;">
-            <strong>${escapeHtml(r.org || "")}</strong> — ${escapeHtml(r.doc_title || "")}
-            ${r.section_or_page ? `<br/><span class="muted">${escapeHtml(r.section_or_page)}</span>` : ""}
+        (m) => `
+          <p style="margin:6px 0;font-size:0.8rem;">
+            <strong>사진 출처</strong> — ${escapeHtml(m.caption || m.alt || m.path)}<br/>
+            <span class="muted">${escapeHtml(m.author)}${m.license ? ` · ${escapeHtml(m.license)}` : ""}</span>
           </p>
         `
       )
-      .join("") + photoRefHtml;
+      .join("");
+    const totalRefCount = (concept.references || []).length + photoCredits.length;
+    const refHtml =
+      (concept.references || [])
+        .map(
+          (r) => `
+            <p style="margin:6px 0;font-size:0.82rem;">
+              <strong>${escapeHtml(r.org || "")}</strong> — ${escapeHtml(r.doc_title || "")}
+              ${r.section_or_page ? `<br/><span class="muted">${escapeHtml(r.section_or_page)}</span>` : ""}
+            </p>
+          `
+        )
+        .join("") + photoRefHtml;
 
-  const idxInExam = data.examConcepts.findIndex((c) => c.conceptId === concept.conceptId);
-  const prevConcept = idxInExam > 0 ? data.examConcepts[idxInExam - 1] : null;
-  const nextConcept =
-    idxInExam >= 0 && idxInExam + 1 < data.examConcepts.length ? data.examConcepts[idxInExam + 1] : null;
+    // Strip redundant leading "38-1. " style prefix if already visually structured cleanly, while keeping official title intact
+    const displayTitle = concept.title;
+
+    conceptBlocksHtml.push(`
+      <article id="concept-anchor-${escapeHtml(concept.conceptId)}" class="chapter-concept-block" data-concept-block="${escapeHtml(concept.conceptId)}">
+        <div class="chapter-section-header">
+          <h3 class="chapter-section-title">${escapeHtml(displayTitle)}</h3>
+          <button class="pin-toggle-btn ${isPinned ? "active" : ""}" type="button" data-pin-concept="${escapeHtml(
+            concept.conceptId
+          )}" aria-pressed="${isPinned ? "true" : "false"}">
+            ${svgIcon(isPinned ? "pin-filled" : "pin", "ico-sm")}
+            <span>${isPinned ? "요약 담김" : "암기 요약 담기"}</span>
+          </button>
+        </div>
+
+        <section class="template-section">
+          <div class="template-section-head">${svgIcon("book-open", "ico-sm")}<span>${sectionLabels.s1}</span></div>
+          ${
+            concept.shortSummary
+              ? `<div class="flow-highlight-box" style="margin-bottom:10px;">${escapeHtml(concept.shortSummary)}</div>`
+              : ""
+          }
+          ${
+            concept.examPoint && renderConceptInlineHtml(concept.examPoint)
+              ? `<p class="theory-para"><strong class="theory-key">출제 포인트:</strong> ${renderConceptInlineHtml(concept.examPoint)}</p>`
+              : ""
+          }
+          ${concept.detail ? `<div class="theory-prose">${renderConceptDetailHtml(concept.detail)}</div>` : ""}
+        </section>
+
+        ${
+          mediaHtml || visualHtml
+            ? `
+              <section class="template-section">
+                <div class="template-section-head">${svgIcon("layers", "ico-sm")}<span>${sectionLabels.s2}</span></div>
+                ${mediaHtml ? `<div style="margin-bottom:10px;">${mediaHtml}</div>` : ""}
+                ${visualHtml}
+              </section>
+            `
+            : ""
+        }
+
+        ${
+          concept.pitfalls || concept.memoryTip
+            ? `
+              <section class="template-section">
+                <div class="template-section-head warn">${svgIcon("flag", "ico-sm")}<span>${sectionLabels.s3}</span></div>
+                ${
+                  concept.pitfalls
+                    ? `<div class="pitfall-warm-box"><strong>함정 · 주의</strong><div class="theory-prose" style="margin-top:4px;">${renderConceptDetailHtml(concept.pitfalls)}</div></div>`
+                    : ""
+                }
+                ${
+                  concept.memoryTip
+                    ? `<div class="memory-sage-box"><strong>암기 팁</strong><div style="margin-top:4px;">${escapeHtml(concept.memoryTip)}</div></div>`
+                    : ""
+                }
+              </section>
+            `
+            : ""
+        }
+
+        ${
+          refHtml
+            ? `
+              <details class="accordion">
+                <summary>참고 출처 및 사진 라이선스 (${totalRefCount})</summary>
+                <div class="accordion-body">${refHtml}</div>
+              </details>
+            `
+            : ""
+        }
+      </article>
+    `);
+  }
+
+  const allChapterDone = chapterObj.concepts.every((c) => notesMap[c.conceptId]?.completed);
 
   els.main.innerHTML = `
     <div class="drill-bar">
-      <button id="btn-detail-back" class="drill-back-btn ${fromQuiz ? "quiz-return" : ""}" type="button">
+      <button id="btn-detail-back" class="drill-back-btn ${retCtx ? "quiz-return" : ""}" type="button">
         ${svgIcon("arrow-left", "ico-sm")}
-        <span>${fromQuiz ? "문제로 돌아가기" : "챕터 목록"}</span>
-      </button>
-      <button id="btn-concept-pin" class="pin-toggle-btn ${isPinned ? "active" : ""}" type="button" aria-pressed="${
-    isPinned ? "true" : "false"
-  }">
-        ${svgIcon(isPinned ? "pin-filled" : "pin", "ico-sm")}
-        <span>${isPinned ? "요약 담김" : "암기요약 담기"}</span>
+        <span>${backLabel}</span>
       </button>
     </div>
 
-    ${sectionPillsHtml}
-
-    <div style="margin:0 2px 10px;">
-      <div class="muted" style="font-size:0.76rem;font-weight:700;">${escapeHtml(partObj.partTitle)}</div>
-      <h2 style="margin:2px 0 0;font-size:1.12rem;font-weight:800;line-height:1.38;">${escapeHtml(concept.title)}</h2>
+    <div class="chapter-hero-card">
+      <div class="chapter-part-eyebrow">${escapeHtml(partObj.partTitle)}</div>
+      <h2 class="chapter-hero-title">${escapeHtml(chapterObj.chapterTitle)}</h2>
     </div>
 
-    <!-- Template Block 1: 핵심 흐름 / 핵심 규정 / 핵심 원리 -->
-    <section class="template-section">
-      <div class="template-section-head">${svgIcon("book-open", "ico-sm")}<span>${sectionLabels.s1}</span></div>
-      ${
-        concept.shortSummary
-          ? `<div class="flow-highlight-box" style="margin-bottom:10px;">${escapeHtml(concept.shortSummary)}</div>`
-          : ""
-      }
-      ${
-        concept.examPoint && renderConceptInlineHtml(concept.examPoint)
-          ? `<p class="theory-para"><strong class="theory-key">출제 포인트:</strong> ${renderConceptInlineHtml(concept.examPoint)}</p>`
-          : ""
-      }
-      ${concept.detail ? `<div class="theory-prose">${renderConceptDetailHtml(concept.detail)}</div>` : ""}
-    </section>
-
-    <!-- Template Block 2: 사진·도판·비교표 / 그림·혼동 O/X / 도판·공식·수치 빈칸 -->
-    ${
-      mediaHtml || visualHtml
-        ? `
-          <section class="template-section">
-            <div class="template-section-head">${svgIcon("layers", "ico-sm")}<span>${sectionLabels.s2}</span></div>
-            ${mediaHtml ? `<div style="margin-bottom:10px;">${mediaHtml}</div>` : ""}
-            ${visualHtml}
-          </section>
-        `
-        : ""
-    }
-
-    <!-- Template Block 3: 함정·암기 팁 / 함정·두문자 / 단위·계산 함정 -->
-    ${
-      concept.pitfalls || concept.memoryTip
-        ? `
-          <section class="template-section">
-            <div class="template-section-head warn">${svgIcon("flag", "ico-sm")}<span>${sectionLabels.s3}</span></div>
-            ${
-              concept.pitfalls
-                ? `<div class="pitfall-warm-box"><strong>함정 · 주의</strong><div class="theory-prose" style="margin-top:4px;">${renderConceptDetailHtml(concept.pitfalls)}</div></div>`
-                : ""
-            }
-            ${
-              concept.memoryTip
-                ? `<div class="memory-sage-box"><strong>암기 팁</strong><div style="margin-top:4px;">${escapeHtml(concept.memoryTip)}</div></div>`
-                : ""
-            }
-          </section>
-        `
-        : ""
-    }
-
-    <!-- Personal Memo & References -->
-    <details class="accordion" ${note.memo ? "open" : ""}>
-      <summary>개인 암기 메모 ${note.memo ? "(작성됨)" : ""}</summary>
-      <div class="accordion-body">
-        <div class="concept-memo-row">
-          <textarea id="concept-memo-input" class="text-input" rows="2" placeholder="나만의 암기 메모를 남겨보세요 (로컬 저장)">${escapeHtml(
-            note.memo || ""
-          )}</textarea>
-          <button id="btn-save-concept-memo" class="btn btn-secondary btn-sm" type="button">저장</button>
-        </div>
-      </div>
-    </details>
-
-    ${
-      refHtml
-        ? `
-          <details class="accordion">
-            <summary>참고 출처 (${totalRefCount})</summary>
-            <div class="accordion-body">${refHtml}</div>
-          </details>
-        `
-        : ""
-    }
+    ${conceptBlocksHtml.join("")}
 
     <div class="card" style="padding:10px 12px;margin-top:10px;">
       <div class="textbook-bottom-bar-row">
         <button id="btn-tb-prev" class="btn btn-secondary btn-nav-side" type="button" ${
-          !prevConcept ? "disabled" : ""
-        }>← 이전</button>
-        <button id="btn-tb-done" class="btn ${note.completed ? "btn-primary" : "btn-secondary"} btn-nav-center" type="button">
-          ${note.completed ? "완료됨 ✓" : "학습 완료"}
+          !prevFlat ? "disabled" : ""
+        }>← 이전 챕터</button>
+        <button id="btn-tb-done" class="btn ${allChapterDone ? "btn-primary" : "btn-secondary"} btn-nav-center" type="button">
+          ${allChapterDone ? "챕터 완료 ✓" : "학습 완료"}
         </button>
         <button id="btn-tb-next" class="btn btn-primary btn-nav-side" type="button" ${
-          !nextConcept ? "disabled" : ""
-        }>다음 →</button>
+          !nextFlat ? "disabled" : ""
+        }>다음 챕터 →</button>
       </div>
     </div>
   `;
 
   document.getElementById("btn-detail-back")?.addEventListener("click", () => {
-    if (fromQuiz) {
-      const ret = state.conceptReturnContext;
-      state.conceptReturnContext = null;
-      setTab("quiz", { scrollY: ret?.scrollY || 0 });
-      startQuizTimerIfNeeded();
-      return;
+    handleAndroidBackAction();
+  });
+
+  // Individual concept manual Memorization Summary toggle (REQ §8, §16)
+  for (const pbtn of els.main.querySelectorAll("[data-pin-concept]")) {
+    pbtn.addEventListener("click", async () => {
+      const cid = pbtn.dataset.pinConcept;
+      const prev = state.conceptState.notes[cid] || {};
+      const nextPinned = !isConceptInManualSummary(prev);
+      state.conceptState.notes[cid] = {
+        ...prev,
+        pinned: nextPinned,
+        favorite: nextPinned,
+        updatedAt: getKstIsoNow(),
+      };
+      await persistConceptState();
+      notifyDbChanged("concept_note");
+      showToast(nextPinned ? "암기 요약본에 담았습니다." : "암기 요약본에서 제거했습니다.");
+      const keepY = window.scrollY;
+      await renderConceptsView();
+      window.scrollTo({ top: keepY, behavior: "instant" });
+    });
+  }
+
+  document.getElementById("btn-tb-done")?.addEventListener("click", async () => {
+    const nextDone = !allChapterDone;
+    for (const c of chapterObj.concepts) {
+      const prev = state.conceptState.notes[c.conceptId] || {};
+      state.conceptState.notes[c.conceptId] = {
+        ...prev,
+        completed: nextDone,
+        updatedAt: getKstIsoNow(),
+      };
     }
-    state.conceptNav.level = "chapters";
-    state.conceptNav.partKey = partObj.partKey;
+    await persistConceptState();
+    notifyDbChanged("concept_note");
+    showToast(nextDone ? "이 챕터 학습을 완료로 표시했습니다." : "챕터 완료 표시를 해제했습니다.");
+    render();
+  });
+
+  document.getElementById("btn-tb-prev")?.addEventListener("click", () => {
+    if (!prevFlat) return;
+    state.conceptNav.partKey = prevFlat.part.partKey;
+    state.conceptNav.chapterKey = prevFlat.chapter.chapterKey;
+    state.conceptNav.focusConceptId = null;
     render();
     window.scrollTo({ top: 0, behavior: "instant" });
   });
 
-  const updateConceptNote = async (patch) => {
-    const prev = state.conceptState.notes[concept.conceptId] || {};
-    state.conceptState.notes[concept.conceptId] = {
-      ...prev,
-      ...patch,
-      updatedAt: getKstIsoNow(),
-    };
-    state.conceptState.lastConceptId = concept.conceptId;
-    state.conceptState.lastExamId = certId;
-    await persistConceptState();
-    notifyDbChanged("concept_note");
-  };
-
-  document.getElementById("btn-concept-pin")?.addEventListener("click", async () => {
-    const nextPinned = !isPinned;
-    await updateConceptNote({ pinned: nextPinned, favorite: nextPinned });
-    showToast(nextPinned ? "암기요약에 담았습니다." : "암기요약에서 제거했습니다.");
-    render();
-  });
-
-  document.getElementById("btn-tb-done")?.addEventListener("click", async () => {
-    const nextDone = !note.completed;
-    await updateConceptNote({ completed: nextDone });
-    showToast(nextDone ? "개념 학습 완료로 표시했습니다." : "완료 표시를 해제했습니다.");
-    render();
-  });
-
-  document.getElementById("btn-save-concept-memo")?.addEventListener("click", async () => {
-    const val = document.getElementById("concept-memo-input")?.value.trim() || "";
-    await updateConceptNote({ memo: val });
-    showToast("개인 메모를 저장했습니다.");
-    render();
-  });
-
-  for (const btn of els.main.querySelectorAll("[data-switch-section]")) {
-    btn.addEventListener("click", () => {
-      state.conceptNav.conceptId = btn.dataset.switchSection;
-      state.conceptNav.revealedCloze = new Set();
-      render();
-      window.scrollTo({ top: 0, behavior: "instant" });
-    });
-  }
-
-  document.getElementById("btn-tb-prev")?.addEventListener("click", () => {
-    if (!prevConcept) return;
-    openConceptDetailById(prevConcept.conceptId, state.conceptReturnContext);
-  });
   document.getElementById("btn-tb-next")?.addEventListener("click", () => {
-    if (!nextConcept) return;
-    openConceptDetailById(nextConcept.conceptId, state.conceptReturnContext);
+    if (!nextFlat) return;
+    state.conceptNav.partKey = nextFlat.part.partKey;
+    state.conceptNav.chapterKey = nextFlat.chapter.chapterKey;
+    state.conceptNav.focusConceptId = null;
+    render();
+    window.scrollTo({ top: 0, behavior: "instant" });
   });
 
-  // Formula spec blank cloze reveal toggles
+  // Formula cloze toggles
   for (const cbtn of els.main.querySelectorAll("[data-cloze-idx]")) {
     cbtn.addEventListener("click", () => {
       const idx = Number(cbtn.dataset.clozeIdx);
       if (state.conceptNav.revealedCloze.has(idx)) state.conceptNav.revealedCloze.delete(idx);
       else state.conceptNav.revealedCloze.add(idx);
-      render();
+      const keepY = window.scrollY;
+      renderConceptsView().then(() => window.scrollTo({ top: keepY, behavior: "instant" }));
     });
   }
-  els.main.querySelector("[data-cloze-toggle-all]")?.addEventListener("click", () => {
-    const totalBlanks = concept.visual?.specBlanks?.length || 0;
-    if (state.conceptNav.revealedCloze.size >= totalBlanks) {
-      state.conceptNav.revealedCloze.clear();
-    } else {
-      for (let i = 0; i < totalBlanks; i++) state.conceptNav.revealedCloze.add(i);
-    }
-    render();
-  });
 
-  // Fullscreen zoom viewer bindings for both images and SVG diagrams
-  for (const img of els.main.querySelectorAll("[data-zoom-src]")) {
-    img.addEventListener("click", () => {
-      openImageZoomViewer({
-        src: img.dataset.zoomSrc,
-        caption: img.dataset.zoomCap,
-        alt: img.dataset.zoomAlt,
-      });
-    });
-  }
+  await bindZoomTriggers(els.main);
+
+  // Gas inline SVG zoom buttons (rendered strictly via isolated Blob URL <img>; Codex §150 #4)
   for (const btn of els.main.querySelectorAll("[data-zoom-svg-concept]")) {
     btn.addEventListener("click", () => {
-      if (!concept.visual?.diagramSvg) return;
+      const targetC = chapterObj.concepts.find((c) => c.conceptId === btn.dataset.zoomSvgConcept);
+      if (!targetC?.visual?.diagramSvg) return;
+      const svgBlob = new Blob([targetC.visual.diagramSvg], { type: "image/svg+xml;charset=utf-8" });
+      const svgUrl = URL.createObjectURL(svgBlob);
+      state.objectUrls.push(svgUrl);
       openImageZoomViewer({
-        svgHtml: concept.visual.diagramSvg,
-        caption: `${concept.title} — 도판 확대`,
-        alt: concept.visual.diagramAlt || "",
+        src: svgUrl,
+        caption: `${targetC.title} — 도판 확대`,
+        alt: targetC.visual.diagramAlt || "",
       });
+    });
+  }
+
+  // Smooth jump directly to exact concept anchor when opened from Wrong Note / Quiz / Search (REQ §8, §14)
+  if (state.conceptNav.focusConceptId) {
+    const focusId = state.conceptNav.focusConceptId;
+    state.conceptNav.focusConceptId = null;
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`concept-anchor-${focusId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        el.classList.add("jump-highlight");
+      }
     });
   }
 }
 
 // ---------------------------------------------------------------------------
-// 3. QUIZ MODE HUB TAB (Mock Exam / Official Past / Part & Chapter Quiz)
+// 3. QUIZ TAB (5 Core Features: 실전 모의고사 · 파트별 · 기출 · 오답노트 · 북마크) (REQ §12~§15)
 // ---------------------------------------------------------------------------
+
+function startRealisticMockExam(certId, eligibleQuestions) {
+  const built = buildRealisticMockExam(eligibleQuestions, {
+    examId: certId,
+    targetCount: certId === "kh-advanced" ? KH_MOCK_EXAM_CONFIG.totalQuestions : Math.min(50, eligibleQuestions.length),
+  });
+  if (!built.ok || built.questionIds.length === 0) {
+    showToast(built.reason || "모의고사를 출제할 수 있는 문항이 부족합니다.");
+    return;
+  }
+  if (built.supplements && built.supplements.length > 0) {
+    const supDesc = built.supplements
+      .map((s) => `${s.for_title} 부족→${s.from_title} +${s.count}`)
+      .join(", ");
+    showToast(`일부 영역 부족분 보충(${supDesc})으로 50문항을 출제했습니다.`);
+  }
+  startSession(built.questionIds, "실전 모의고사", {
+    examId: certId,
+    quizMode: "mock",
+    shortLabel: "실전 모의고사",
+    pointMap: built.pointMap,
+    totalPoints: built.totalPoints,
+    partCounts: built.partCounts,
+    shortfalls: built.shortfalls,
+    supplements: built.supplements,
+  });
+}
+
+function renderWrongNoteSubview(activeCert, data) {
+  const certId = activeCert.cert_id;
+  const rows = data.wrongRows;
+  const maskedIds = getMaskedActiveMockQuestionIds(state.snapshot);
+  const circled = { A: "①", B: "②", C: "③", D: "④", E: "⑤" };
+
+  els.main.innerHTML = `
+    <div class="drill-bar">
+      <button id="btn-wn-back" class="drill-back-btn" type="button">
+        ${svgIcon("arrow-left", "ico-sm")}
+        <span>퀴즈 메뉴</span>
+      </button>
+      <button id="btn-wn-retry-all" class="btn btn-primary btn-sm" type="button" ${
+        rows.length === 0 ? "disabled" : ""
+      }>오답 전체 다시 풀기</button>
+    </div>
+
+    <div class="section-heading" style="margin-top:4px;">오답노트 (${rows.length}문항)</div>
+
+    ${
+      rows.length === 0
+        ? `
+          <div class="card">
+            <h3 class="card-title">등록된 오답이 없습니다</h3>
+            <p class="helper-text" style="margin-bottom:0;">
+              문제를 풀거나 실전 모의고사를 제출해 오답이 생기면 이곳에 자동으로 정리됩니다.
+            </p>
+          </div>
+        `
+        : rows
+            .map(({ question: q, progress: p }) => {
+              const isMasked = maskedIds.has(q.id);
+              const canon = getCanonicalPartMeta(certId, q.unit_id, state.snapshot.unitMap.get(q.unit_id)?.title);
+              const myAns = p.last_wrong_choice_id || p.last_selected_choice_id || null;
+              const correctId = q.question_type === "mcq" ? q.answer?.correct_choice_id : q.answer?.model_answer;
+              const isPinned = isQuestionInManualSummary(p);
+              const isBookmarked = isQuestionBookmarked(p);
+              const rawCids = [
+                ...(Array.isArray(q.concept_ids) ? q.concept_ids : []),
+                ...(Array.isArray(q.explanation?.concept_ids) ? q.explanation.concept_ids : []),
+              ];
+              const linkedCid = rawCids.find((cid) => data.catalog.conceptMap.has(cid)) || null;
+              const cnotes = q.explanation?.choice_notes
+                ? (q.choices || [])
+                    .map((c) => {
+                      const nt = q.explanation.choice_notes[c.id];
+                      if (!nt) return "";
+                      const isAns = c.id === q.answer?.correct_choice_id;
+                      return `<p style="margin:4px 0;font-size:0.84rem;"><strong>${escapeHtml(
+                        circled[c.id] || c.id
+                      )}${isAns ? " (정답)" : ""}:</strong> ${escapeHtml(nt)}</p>`;
+                    })
+                    .join("")
+                : "";
+
+              return `
+                <article id="wrong-note-card-${escapeHtml(q.id)}" class="wrong-note-card">
+                  <div class="wrong-note-meta">
+                    <span class="quiz-tag">${escapeHtml(canon.title)}</span>
+                    <span class="summary-tag wrong">오답 ${Number(p.wrong_count || 1)}회</span>
+                  </div>
+                  <div style="font-weight:800;font-size:0.93rem;line-height:1.5;">${escapeHtml(q.stem)}</div>
+                  ${
+                    isMasked
+                      ? `<div class="banner warn" style="margin:8px 0 0;font-size:0.82rem;">진행 중인 실전 모의고사 출제 문항입니다. 모의고사 제출 후 정답과 해설이 공개됩니다.</div>`
+                      : `
+                        ${
+                          q.stimulus_box
+                            ? `<div class="stimulus-box" style="margin:8px 0;padding:10px 12px;font-size:0.86rem;">${escapeHtml(
+                                q.stimulus_box
+                              )}</div>`
+                            : ""
+                        }
+                        <div class="wrong-answer-compare">
+                          <span class="answer-pill mine">내 선택: ${
+                            myAns ? escapeHtml(circled[myAns] || myAns) : "미선택"
+                          }</span>
+                          <span class="answer-pill correct">실제 정답: ${escapeHtml(
+                            circled[correctId] || correctId || "-"
+                          )}</span>
+                        </div>
+
+                        <details class="exp-ladder-accordion" style="margin-top:8px;">
+                          <summary>상세 · 선지별 해설 보기</summary>
+                          <div class="exp-ladder-body">
+                            ${
+                              q.explanation?.core
+                                ? `<p style="margin:0 0 8px;font-weight:600;">${escapeHtml(q.explanation.core)}</p>`
+                                : ""
+                            }
+                            ${cnotes}
+                            ${
+                              q.explanation?.pitfalls
+                                ? `<div class="pitfall-warm-box" style="margin-top:8px;margin-bottom:6px;"><strong>함정:</strong> ${escapeHtml(
+                                    q.explanation.pitfalls
+                                  )}</div>`
+                                : ""
+                            }
+                            ${
+                              q.explanation?.memory_tip
+                                ? `<div class="memory-sage-box" style="margin-top:6px;"><strong>암기 팁:</strong> ${escapeHtml(
+                                    q.explanation.memory_tip
+                                  )}</div>`
+                                : ""
+                            }
+                          </div>
+                        </details>
+                      `
+                  }
+
+                  <div class="card-action-bar">
+                    ${
+                      !isMasked
+                        ? `<button class="btn btn-primary btn-xs" type="button" data-wn-retry-qid="${escapeHtml(q.id)}">다시 풀기</button>`
+                        : ""
+                    }
+                    ${
+                      linkedCid && !isMasked
+                        ? `<button class="btn btn-secondary btn-xs" type="button" data-wn-concept="${escapeHtml(
+                            linkedCid
+                          )}" data-wn-qid="${escapeHtml(q.id)}">관련 개념 보기</button>`
+                        : ""
+                    }
+                    <button class="btn btn-secondary btn-xs" type="button" data-wn-pin="${escapeHtml(q.id)}">
+                      ${isPinned ? "요약 담김 ✓" : "암기 요약 담기"}
+                    </button>
+                    <button class="btn btn-secondary btn-xs" type="button" data-wn-bm="${escapeHtml(q.id)}">
+                      ${isBookmarked ? "북마크됨 ★" : "북마크"}
+                    </button>
+                    <button class="btn btn-secondary btn-xs" type="button" data-wn-dismiss="${escapeHtml(q.id)}">목록 제거</button>
+                  </div>
+                </article>
+              `;
+            })
+            .join("")
+    }
+  `;
+
+  document.getElementById("btn-wn-back")?.addEventListener("click", () => {
+    state.quizSubView = "hub";
+    render();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  });
+
+  document.getElementById("btn-wn-retry-all")?.addEventListener("click", () => {
+    startSession(
+      rows.map((r) => r.question.id),
+      "오답노트 다시 풀기",
+      { examId: certId, quizMode: "instant", shortLabel: "오답노트" }
+    );
+  });
+
+  for (const btn of els.main.querySelectorAll("[data-wn-retry-qid]")) {
+    btn.addEventListener("click", () => {
+      startSession([btn.dataset.wnRetryQid], "오답 다시 풀기", {
+        examId: certId,
+        quizMode: "instant",
+        shortLabel: "오답 복습",
+      });
+    });
+  }
+
+  for (const btn of els.main.querySelectorAll("[data-wn-concept]")) {
+    btn.addEventListener("click", () => {
+      openConceptDetailById(btn.dataset.wnConcept, {
+        fromTab: "study",
+        quizSubView: "wrong_note",
+        scrollY: window.scrollY,
+        anchorQid: btn.dataset.wnQid || null,
+      });
+    });
+  }
+
+  for (const btn of els.main.querySelectorAll("[data-wn-pin]")) {
+    btn.addEventListener("click", async () => {
+      const q = rows.find((r) => r.question.id === btn.dataset.wnPin)?.question;
+      if (!q) return;
+      const next = await toggleQuestionSummaryPinAtomic(q);
+      notifyDbChanged("pin_question");
+      await refreshSnapshot();
+      showToast(next ? "암기 요약본에 담았습니다." : "암기 요약본에서 제거했습니다.");
+      const keepY = window.scrollY;
+      render();
+      window.scrollTo({ top: keepY, behavior: "instant" });
+    });
+  }
+
+  for (const btn of els.main.querySelectorAll("[data-wn-bm]")) {
+    btn.addEventListener("click", async () => {
+      const q = rows.find((r) => r.question.id === btn.dataset.wnBm)?.question;
+      if (!q) return;
+      const next = await toggleQuestionBookmarkAtomic(q);
+      notifyDbChanged("bookmark");
+      await refreshSnapshot();
+      showToast(next ? "북마크에 저장했습니다." : "북마크를 해제했습니다.");
+      const keepY = window.scrollY;
+      render();
+      window.scrollTo({ top: keepY, behavior: "instant" });
+    });
+  }
+
+  for (const btn of els.main.querySelectorAll("[data-wn-dismiss]")) {
+    btn.addEventListener("click", async () => {
+      const qid = btn.dataset.wnDismiss;
+      await dismissWrongNoteAtomic(qid);
+      notifyDbChanged("wrong_dismiss");
+      await refreshSnapshot();
+      showToast("오답노트 목록에서 제거했습니다. (풀이 이력·북마크·암기요약은 보존)");
+      const keepY = window.scrollY;
+      render();
+      window.scrollTo({ top: keepY, behavior: "instant" });
+    });
+  }
+}
+
+function renderBookmarksSubview(activeCert, data) {
+  const certId = activeCert.cert_id;
+  const rows = data.bookmarkRows;
+  const maskedIds = getMaskedActiveMockQuestionIds(state.snapshot);
+
+  els.main.innerHTML = `
+    <div class="drill-bar">
+      <button id="btn-bm-back" class="drill-back-btn" type="button">
+        ${svgIcon("arrow-left", "ico-sm")}
+        <span>퀴즈 메뉴</span>
+      </button>
+      <button id="btn-bm-retry-all" class="btn btn-primary btn-sm" type="button" ${
+        rows.length === 0 ? "disabled" : ""
+      }>북마크 전체 풀기</button>
+    </div>
+
+    <div class="section-heading" style="margin-top:4px;">문제 북마크 (${rows.length}문항)</div>
+
+    ${
+      rows.length === 0
+        ? `
+          <div class="card">
+            <h3 class="card-title">북마크한 문제가 없습니다</h3>
+            <p class="helper-text" style="margin-bottom:0;">
+              정답을 맞혔더라도 헷갈리거나 다시 풀고 싶은 문제는 풀이 화면 상단의 ★ 북마크 버튼으로 저장할 수 있습니다.
+            </p>
+          </div>
+        `
+        : rows
+            .map(({ question: q, progress: p }) => {
+              const isMasked = maskedIds.has(q.id);
+              const canon = getCanonicalPartMeta(certId, q.unit_id, state.snapshot.unitMap.get(q.unit_id)?.title);
+              const isPinned = isQuestionInManualSummary(p);
+              const rawCids = [
+                ...(Array.isArray(q.concept_ids) ? q.concept_ids : []),
+                ...(Array.isArray(q.explanation?.concept_ids) ? q.explanation.concept_ids : []),
+              ];
+              const linkedCid = rawCids.find((cid) => data.catalog.conceptMap.has(cid)) || null;
+              return `
+                <article id="bookmark-card-${escapeHtml(q.id)}" class="wrong-note-card">
+                  <div class="wrong-note-meta">
+                    <span class="quiz-tag">${escapeHtml(canon.title)}</span>
+                    <span class="summary-tag question">북마크 ★</span>
+                  </div>
+                  <div style="font-weight:800;font-size:0.93rem;line-height:1.5;">${escapeHtml(q.stem)}</div>
+                  ${
+                    isMasked
+                      ? `<div class="banner warn" style="margin:8px 0 0;font-size:0.8rem;">진행 중인 실전 모의고사 출제 문항입니다.</div>`
+                      : ""
+                  }
+                  <div class="card-action-bar">
+                    ${
+                      !isMasked
+                        ? `<button class="btn btn-primary btn-xs" type="button" data-bm-solve-qid="${escapeHtml(q.id)}">다시 풀기</button>`
+                        : ""
+                    }
+                    ${
+                      linkedCid && !isMasked
+                        ? `<button class="btn btn-secondary btn-xs" type="button" data-bm-concept="${escapeHtml(
+                            linkedCid
+                          )}" data-bm-qid="${escapeHtml(q.id)}">관련 개념 보기</button>`
+                        : ""
+                    }
+                    <button class="btn btn-secondary btn-xs" type="button" data-bm-pin="${escapeHtml(q.id)}">
+                      ${isPinned ? "요약 담김 ✓" : "암기 요약 담기"}
+                    </button>
+                    <button class="btn btn-secondary btn-xs" type="button" data-bm-remove="${escapeHtml(q.id)}">북마크 해제</button>
+                  </div>
+                </article>
+              `;
+            })
+            .join("")
+    }
+  `;
+
+  document.getElementById("btn-bm-back")?.addEventListener("click", () => {
+    state.quizSubView = "hub";
+    render();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  });
+
+  document.getElementById("btn-bm-retry-all")?.addEventListener("click", () => {
+    startSession(
+      rows.map((r) => r.question.id),
+      "북마크 문제 풀이",
+      { examId: certId, quizMode: "instant", shortLabel: "북마크 복습" }
+    );
+  });
+
+  for (const btn of els.main.querySelectorAll("[data-bm-solve-qid]")) {
+    btn.addEventListener("click", () => {
+      startSession([btn.dataset.bmSolveQid], "북마크 문제 풀이", {
+        examId: certId,
+        quizMode: "instant",
+        shortLabel: "북마크 복습",
+      });
+    });
+  }
+
+  for (const btn of els.main.querySelectorAll("[data-bm-concept]")) {
+    btn.addEventListener("click", () => {
+      openConceptDetailById(btn.dataset.bmConcept, {
+        fromTab: "study",
+        quizSubView: "bookmarks",
+        scrollY: window.scrollY,
+        anchorQid: btn.dataset.bmQid || null,
+      });
+    });
+  }
+
+  for (const btn of els.main.querySelectorAll("[data-bm-pin]")) {
+    btn.addEventListener("click", async () => {
+      const q = rows.find((r) => r.question.id === btn.dataset.bmPin)?.question;
+      if (!q) return;
+      const next = await toggleQuestionSummaryPinAtomic(q);
+      notifyDbChanged("pin_question");
+      await refreshSnapshot();
+      showToast(next ? "암기 요약본에 담았습니다." : "암기 요약본에서 제거했습니다.");
+      const keepY = window.scrollY;
+      render();
+      window.scrollTo({ top: keepY, behavior: "instant" });
+    });
+  }
+
+  for (const btn of els.main.querySelectorAll("[data-bm-remove]")) {
+    btn.addEventListener("click", async () => {
+      const q = rows.find((r) => r.question.id === btn.dataset.bmRemove)?.question;
+      if (!q) return;
+      await toggleQuestionBookmarkAtomic(q);
+      notifyDbChanged("bookmark");
+      await refreshSnapshot();
+      showToast("북마크를 해제했습니다.");
+      const keepY = window.scrollY;
+      render();
+      window.scrollTo({ top: keepY, behavior: "instant" });
+    });
+  }
+}
 
 function renderQuizHubView() {
   const activeCert = getActiveCert();
@@ -1595,76 +2427,75 @@ function renderQuizHubView() {
 
   const certId = activeCert.cert_id;
   const locked = isExamLocked(certId);
-  const data = getCertPinnedAndWrongData(certId);
+  const data = getCertStudyData(certId);
+
+  if (state.quizSubView === "wrong_note") {
+    renderWrongNoteSubview(activeCert, data);
+    return;
+  }
+  if (state.quizSubView === "bookmarks") {
+    renderBookmarksSubview(activeCert, data);
+    return;
+  }
+
   const allEligible = data.eligible;
   const activeSession = state.snapshot.settings.active_session;
-  const hasResume =
-    activeSession &&
-    activeSession.question_ids?.length > 0 &&
-    (!activeSession.exam_id || activeSession.exam_id === certId);
+  const belongsToCert =
+    activeSession && (!activeSession.exam_id || activeSession.exam_id === certId);
+  const sessionHealth = belongsToCert
+    ? inspectActiveSessionHealth(activeSession, allEligible)
+    : { status: "none", missingCount: 0 };
 
-  // Official past questions
   const pastQuestions = allEligible.filter((q) => q.source_type === "official_past");
   const pastRounds = groupPastQuestionsByRound(state.snapshot, certId);
   const pastCfg = EXAM_PAST_CONFIG[certId] || { enabled: false };
 
-  // Build Part / Chapter options for Part Quiz
-  const unitList = [];
-  const seenUnits = new Set();
+  // Build canonical 9-part list sorted strictly by canonical order (REQ §7, §12 — NO chapter selector!)
+  const unitMapAgg = new Map();
   for (const q of allEligible) {
-    if (seenUnits.has(q.unit_id)) continue;
-    seenUnits.add(q.unit_id);
     const uMeta = state.snapshot.unitMap.get(q.unit_id);
-    unitList.push({
-      unit_id: q.unit_id,
-      title: uMeta?.title || q.unit_id,
-      order: uMeta?.order ?? 99,
-      count: allEligible.filter((x) => x.unit_id === q.unit_id).length,
-    });
+    const canon = getCanonicalPartMeta(certId, q.unit_id, uMeta?.title || q.unit_id, uMeta?.order ?? 99);
+    if (!unitMapAgg.has(canon.unit_id)) {
+      unitMapAgg.set(canon.unit_id, {
+        unit_id: canon.unit_id,
+        title: canon.title,
+        shortTitle: canon.shortTitle,
+        order: canon.order,
+        count: 0,
+      });
+    }
+    unitMapAgg.get(canon.unit_id).count++;
   }
-  unitList.sort((a, b) => a.order - b.order);
+  const unitList = Array.from(unitMapAgg.values()).sort((a, b) => a.order - b.order);
 
-  const selectedUnitId = state.quizForm.partKey || "";
-  const unitPool = selectedUnitId
+  const selectedUnitId = unitList.some((u) => u.unit_id === state.quizForm.partKey)
+    ? state.quizForm.partKey
+    : "";
+  const selectedPartObj = unitList.find((u) => u.unit_id === selectedUnitId) || null;
+  const finalPartPool = selectedUnitId
     ? allEligible.filter((q) => q.unit_id === selectedUnitId)
     : allEligible;
 
-  // Chapter filter within selected unit (if chapter_code exists)
-  const chapterTitleMap = new Map();
-  for (const c of data.examConcepts || []) {
-    const code = c.chapterCode || c.chapter_code || "";
-    if (code && !chapterTitleMap.has(code) && c.chapterTitle) {
-      chapterTitleMap.set(code, c.chapterTitle);
-    }
-  }
-  const chapterCodes = Array.from(
-    new Set(unitPool.map((q) => q.chapter_code).filter(Boolean))
-  ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-
-  const selectedChapter =
-    state.quizForm.chapterKey && chapterCodes.includes(state.quizForm.chapterKey)
-      ? state.quizForm.chapterKey
-      : "";
-  const finalPartPool = selectedChapter
-    ? unitPool.filter((q) => q.chapter_code === selectedChapter)
-    : unitPool;
-
-  const mockPresets = [10, 20, 50, 999];
   const partCounts = [5, 10, 20, 999];
-
-  const actualMockCount = Math.min(allEligible.length, state.quizForm.mockCount || 20);
   const actualPartCount = Math.min(finalPartPool.length, state.quizForm.partCount || 10);
+  const validFiveMcqCount =
+    certId === "kh-advanced" ? allEligible.filter(isValidFiveChoiceMcq).length : allEligible.length;
+  const canStartRealisticMock =
+    certId === "kh-advanced"
+      ? validFiveMcqCount >= KH_MOCK_EXAM_CONFIG.totalQuestions
+      : allEligible.length > 0;
+  const mockTargetCount =
+    certId === "kh-advanced" ? KH_MOCK_EXAM_CONFIG.totalQuestions : Math.min(50, allEligible.length);
 
   els.main.innerHTML = `
+    ${renderSnapshotSyncErrorBannerHtml()}
     ${
-      hasResume
+      sessionHealth.status === "ok" || sessionHealth.status === "partial"
         ? `
           <div class="resume-card">
-            <div style="min-width:0;">
-              <div style="font-size:0.75rem;font-weight:800;color:var(--primary);">진행 중인 퀴즈</div>
-              <div style="font-size:0.9rem;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                ${escapeHtml(activeSession.mode_label)} (${activeSession.current_index + 1} / ${activeSession.question_ids.length})
-              </div>
+            <div class="resume-card-info">
+              <div class="resume-card-eyebrow">진행 중인 퀴즈</div>
+              <div class="resume-card-title">${escapeHtml(formatConciseSessionLabel(activeSession))}</div>
             </div>
             <button id="btn-hub-resume" class="btn btn-primary btn-sm" type="button">계속하기</button>
           </div>
@@ -1672,38 +2503,91 @@ function renderQuizHubView() {
         : ""
     }
 
-    <!-- Mode 1: 실전 랜덤 모의고사 -->
+    <!-- Quick Subviews: ④ 오답노트 & ⑤ 문제 북마크 -->
+    <div class="quiz-subnav-grid">
+      <button id="btn-open-wrong-note" class="quiz-subnav-card" type="button">
+        <span class="quiz-subnav-ico wrong" aria-hidden="true">${svgIcon("refresh")}</span>
+        <span style="min-width:0;">
+          <div style="font-weight:800;font-size:0.9rem;">오답노트</div>
+          <div class="muted" style="font-size:0.76rem;">${data.wrongRows.length}문항</div>
+        </span>
+      </button>
+      <button id="btn-open-bookmarks" class="quiz-subnav-card" type="button">
+        <span class="quiz-subnav-ico bookmark" aria-hidden="true">${svgIcon("star-filled")}</span>
+        <span style="min-width:0;">
+          <div style="font-weight:800;font-size:0.9rem;">문제 북마크</div>
+          <div class="muted" style="font-size:0.76rem;">${data.bookmarkRows.length}문항</div>
+        </span>
+      </button>
+    </div>
+
+    <!-- ① 실전 모의고사 (50문항 고정 · 100점 배점 · 등급 채점 · 타이머 없음) (REQ §13) -->
     <section class="mode-card">
       <div class="mode-card-header">
-        <h2 class="card-title">1. 실전 랜덤 모의고사</h2>
-        <span class="mode-badge">전 범위 ${allEligible.length}문항</span>
+        <h2 class="card-title">1. 실전 모의고사</h2>
+        <span class="mode-badge">${mockTargetCount}문항 · 100점</span>
       </div>
       <p class="helper-text">
-        전 범위 무작위 셔플 · 상단 경과 타이머 · 실제 시험처럼 선택만 진행한 뒤 마지막에 <strong>일괄 제출·채점</strong>합니다.
+        한능검 심화 공개 경향 기반 <strong>추정 출제 비중 모델</strong>(전근대·근현대·주제통합)과 차등 배점(1·2·3점, 총 100점)을 적용해 <strong>50문항</strong>을 고정 출제합니다. 최종 제출 시 1~3급 등급과 취약 영역을 분석합니다.
       </p>
-      <div class="chip-row">
-        ${mockPresets
-          .map((n) => {
-            const label = n === 999 ? `전체 (${allEligible.length})` : `${n}문항`;
-            return `<button class="chip ${
-              (state.quizForm.mockCount || 20) === n ? "active" : ""
-            }" type="button" data-mock-cnt="${n}">${label}</button>`;
-          })
-          .join("")}
-      </div>
+      ${
+        !canStartRealisticMock && certId === "kh-advanced"
+          ? `<div class="banner warn" style="margin-bottom:10px;font-size:0.82rem;">실전 모의고사는 유효한 고유 5지선다 50문항 이상이 필요합니다 (현재 ${validFiveMcqCount}문항).</div>`
+          : ""
+      }
       <button id="btn-start-mock" class="btn btn-primary btn-block" type="button" ${
-        locked || actualMockCount === 0 ? "disabled" : ""
-      }>실전 모의고사 시작 (${actualMockCount}문항)</button>
+        locked || !canStartRealisticMock ? "disabled" : ""
+      }>실전 모의고사 시작 (${mockTargetCount}문항)</button>
     </section>
 
-    <!-- Mode 2: 기출문제 집중 풀이 -->
+    <!-- ② 파트별 문제풀이 (9개 정식 파트 선택 · 챕터 세부 선택 없음) (REQ §12) -->
     <section class="mode-card">
       <div class="mode-card-header">
-        <h2 class="card-title">2. 기출문제 집중 풀이</h2>
+        <h2 class="card-title">2. 파트별 문제풀이</h2>
+        <span class="mode-badge">${finalPartPool.length}문항</span>
+      </div>
+      <p class="helper-text">원하는 파트를 선택해 1문항씩 즉시 채점하고 해설을 확인합니다.</p>
+
+      <label class="field-label" for="hub-part-sel">파트 선택</label>
+      <select id="hub-part-sel" class="select-input">
+        <option value="">전체 파트 (${allEligible.length}문항)</option>
+        ${unitList
+          .map(
+            (u) =>
+              `<option value="${escapeHtml(u.unit_id)}" ${
+                selectedUnitId === u.unit_id ? "selected" : ""
+              }>${escapeHtml(u.title)} (${u.count}문항)</option>`
+          )
+          .join("")}
+      </select>
+
+      <label class="field-label">문항 수 · 출제 순서</label>
+      <div class="chip-row">
+        ${partCounts
+          .map(
+            (n) =>
+              `<button class="chip ${
+                (state.quizForm.partCount || 10) === n ? "active" : ""
+              }" type="button" data-part-cnt="${n}">${n === 999 ? "전체" : `${n}문항`}</button>`
+          )
+          .join("")}
+        <button class="chip ${state.quizForm.partOrder === "random" ? "active" : ""}" type="button" data-part-order="random">랜덤</button>
+        <button class="chip ${state.quizForm.partOrder === "sequential" ? "active" : ""}" type="button" data-part-order="sequential">순차</button>
+      </div>
+
+      <button id="btn-start-part" class="btn btn-primary btn-block" type="button" ${
+        locked || actualPartCount === 0 ? "disabled" : ""
+      }>파트별 문제풀이 시작 (${actualPartCount}문항)</button>
+    </section>
+
+    <!-- ③ 기출문제 -->
+    <section class="mode-card">
+      <div class="mode-card-header">
+        <h2 class="card-title">3. 기출문제</h2>
         <span class="mode-badge">기출 ${pastQuestions.length}문항</span>
       </div>
       <p class="helper-text">
-        공식 기출(<code>official_past</code>) 문항만 필터링하여 1문항씩 즉시 채점·해설 확인합니다.
+        등록된 공식 기출(<code>official_past</code>) 문항만 필터링하여 1문항씩 즉시 채점·해설 확인합니다.
       </p>
       <div style="display:flex;flex-direction:column;gap:8px;">
         <button id="btn-start-past" class="btn btn-primary btn-block" type="button" ${
@@ -1730,95 +2614,38 @@ function renderQuizHubView() {
           : ""
       }
     </section>
-
-    <!-- Mode 3: 과목·파트별 퀴즈 -->
-    <section class="mode-card">
-      <div class="mode-card-header">
-        <h2 class="card-title">3. 과목 · 파트별 퀴즈</h2>
-        <span class="mode-badge">선택 범위 ${finalPartPool.length}문항</span>
-      </div>
-      <p class="helper-text">원하는 파트나 챕터만 골라 1문항씩 즉시 채점하며 집중 풀이합니다.</p>
-
-      <label class="field-label" for="hub-part-sel">파트 선택</label>
-      <select id="hub-part-sel" class="select-input">
-        <option value="">전체 파트 (${allEligible.length}문항)</option>
-        ${unitList
-          .map(
-            (u) =>
-              `<option value="${escapeHtml(u.unit_id)}" ${
-                selectedUnitId === u.unit_id ? "selected" : ""
-              }>${escapeHtml(u.title)} (${u.count}문항)</option>`
-          )
-          .join("")}
-      </select>
-
-      ${
-        chapterCodes.length > 1
-          ? `
-            <label class="field-label" for="hub-chapter-sel">챕터 세부 선택</label>
-            <select id="hub-chapter-sel" class="select-input">
-              <option value="">선택 파트 전체 (${unitPool.length}문항)</option>
-              ${chapterCodes
-                .map((code) => {
-                  const cnt = unitPool.filter((q) => q.chapter_code === code).length;
-                  const chLabel = chapterTitleMap.get(code) || code.toUpperCase();
-                  return `<option value="${escapeHtml(code)}" ${
-                    selectedChapter === code ? "selected" : ""
-                  }>${escapeHtml(chLabel)} (${cnt}문항)</option>`;
-                })
-                .join("")}
-            </select>
-          `
-          : ""
-      }
-
-      <label class="field-label">문항 수 · 출제 순서</label>
-      <div class="chip-row">
-        ${partCounts
-          .map(
-            (n) =>
-              `<button class="chip ${
-                (state.quizForm.partCount || 10) === n ? "active" : ""
-              }" type="button" data-part-cnt="${n}">${n === 999 ? "전체" : `${n}문항`}</button>`
-          )
-          .join("")}
-        <button class="chip ${state.quizForm.partOrder === "random" ? "active" : ""}" type="button" data-part-order="random">랜덤</button>
-        <button class="chip ${state.quizForm.partOrder === "sequential" ? "active" : ""}" type="button" data-part-order="sequential">순차</button>
-      </div>
-
-      <button id="btn-start-part" class="btn btn-primary btn-block" type="button" ${
-        locked || actualPartCount === 0 ? "disabled" : ""
-      }>파트별 퀴즈 시작 (${actualPartCount}문항)</button>
-    </section>
   `;
 
+  bindSnapshotSyncRetryButton();
+
   document.getElementById("btn-hub-resume")?.addEventListener("click", () => {
-    openQuizSession(activeSession);
+    resumeActiveQuizFromLatest().catch(() => {});
   });
 
-  for (const btn of els.main.querySelectorAll("[data-mock-cnt]")) {
-    btn.addEventListener("click", () => {
-      state.quizForm.mockCount = Number(btn.dataset.mockCnt);
-      render();
-    });
-  }
+  document.getElementById("btn-open-wrong-note")?.addEventListener("click", () => {
+    state.quizSubView = "wrong_note";
+    pushSubHistory();
+    render();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  });
+
+  document.getElementById("btn-open-bookmarks")?.addEventListener("click", () => {
+    state.quizSubView = "bookmarks";
+    pushSubHistory();
+    render();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  });
 
   document.getElementById("btn-start-mock")?.addEventListener("click", () => {
-    const ids = [...allEligible]
-      .sort(() => Math.random() - 0.5)
-      .slice(0, actualMockCount)
-      .map((q) => q.id);
-    startSession(ids, `${activeCert.short_name} 랜덤 모의고사 (${ids.length}문항)`, {
-      examId: certId,
-      quizMode: "mock",
-    });
+    startRealisticMockExam(certId, allEligible);
   });
 
   document.getElementById("btn-start-past")?.addEventListener("click", () => {
     const ids = pastQuestions.map((q) => q.id);
-    startSession(ids, `${activeCert.short_name} 기출문제 집중 풀이`, {
+    startSession(ids, "기출문제 집중 풀이", {
       examId: certId,
       quizMode: "instant",
+      shortLabel: "기출문제",
     });
   });
 
@@ -1833,20 +2660,14 @@ function renderQuizHubView() {
       if (!rObj || rObj.eligible.length === 0) return;
       startSession(
         rObj.eligible.map((q) => q.id),
-        `${activeCert.short_name} 제${rNum}회 기출`,
-        { examId: certId, quizMode: "instant" }
+        `제${rNum}회 기출`,
+        { examId: certId, quizMode: "instant", shortLabel: `제${rNum}회 기출` }
       );
     });
   }
 
   document.getElementById("hub-part-sel")?.addEventListener("change", (e) => {
     state.quizForm.partKey = e.target.value;
-    state.quizForm.chapterKey = "";
-    render();
-  });
-
-  document.getElementById("hub-chapter-sel")?.addEventListener("change", (e) => {
-    state.quizForm.chapterKey = e.target.value;
     render();
   });
 
@@ -1870,20 +2691,131 @@ function renderQuizHubView() {
       list.sort(() => Math.random() - 0.5);
     }
     const ids = list.slice(0, actualPartCount).map((q) => q.id);
-    startSession(ids, `${activeCert.short_name} 파트별 퀴즈`, {
+    const shortLabel = selectedPartObj ? selectedPartObj.shortTitle : "전 범위 연습";
+    startSession(ids, shortLabel, {
       examId: certId,
       quizMode: "instant",
+      shortLabel,
     });
   });
 }
 
 // ---------------------------------------------------------------------------
-// 3.5. QUIZ SOLVING ENGINE & VIEW (Zero Spoiler + Accordion + Fixed 4-Btn Dock)
+// 3.5. QUIZ SOLVING ENGINE & VIEW (Zero Spoiler + No Timer + Bookmark + 4-Btn Dock)
 // ---------------------------------------------------------------------------
+
+function hasUnfinishedActiveSession() {
+  const existing = state.snapshot?.settings?.active_session;
+  if (!existing || !Array.isArray(existing.question_ids) || existing.question_ids.length === 0) {
+    return false;
+  }
+  if (existing.quiz_mode === "mock" && existing.mock_submitted === true) {
+    return false;
+  }
+  if (existing.quiz_mode !== "mock") {
+    const gradedCount = Object.keys(existing.results || {}).length;
+    if (gradedCount >= existing.question_ids.length) return false;
+  }
+  return true;
+}
+
+function invalidateFinishConfirmModal() {
+  state.pendingFinishTarget = null;
+  state.pendingUngradedIndex = -1;
+  if (els.quizFinishModal && !els.quizFinishModal.classList.contains("hidden")) {
+    closeModal("quiz-finish-modal");
+  }
+}
+
+/**
+ * Authoritatively invalidates all pre-restore / pre-reset local quiz handles, pending modals,
+ * and stale active_session snapshot cache so restored or reset DB state ALWAYS wins (Codex §166 #1, #2).
+ */
+function invalidateAllLocalQuizState(clearSnapshotSession = true) {
+  clearSummaryPrintSheet("invalidate_quiz_state");
+  const curGen = state.quizSync.getGeneration();
+  state.quizSync.markAborted(curGen, "reset");
+  state.quizSync.bumpGeneration();
+  invalidateFinishConfirmModal();
+  state.pendingNewSession = null;
+  if (els.sessionConflictModal && !els.sessionConflictModal.classList.contains("hidden")) {
+    closeModal("session-conflict-modal");
+  }
+  state.quiz = null;
+  if (clearSnapshotSession && state.snapshot?.settings) {
+    state.snapshot.settings.active_session = null;
+  }
+}
+
+function renderSnapshotSyncErrorBannerHtml() {
+  if (!state.snapshotSyncError) return "";
+  return `
+    <div class="banner warn" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+      <div style="min-width:0;flex:1 1 180px;font-size:0.83rem;">
+        ${escapeHtml(state.snapshotSyncError)}
+      </div>
+      <button id="btn-retry-snapshot-refresh" class="btn btn-primary btn-xs" type="button">화면 다시 불러오기</button>
+    </div>
+  `;
+}
+
+function bindSnapshotSyncRetryButton() {
+  document.getElementById("btn-retry-snapshot-refresh")?.addEventListener("click", async () => {
+    const pendingRemote = state.crossTabSync.getPendingReason();
+    if (pendingRemote) {
+      await revalidateActiveView("cross_tab_retry", pendingRemote);
+      return;
+    }
+    try {
+      await refreshSnapshot();
+      state.snapshotSyncError = null;
+      showToast("최신 학습 상태를 불러왔습니다.");
+      render();
+    } catch (err) {
+      showToast(`화면 조회에 다시 실패했습니다: ${err?.message || "저장소 오류"}`);
+    }
+  });
+}
+
+function openSessionConflictModalFor(existing, questionIds, modeLabel, options) {
+  const savedAnsCount =
+    existing.quiz_mode === "mock"
+      ? Object.values(existing.mock_answers || {}).filter(Boolean).length
+      : Object.keys(existing.results || {}).length +
+        Object.values(existing.draft_choices || {}).filter(Boolean).length;
+  state.pendingNewSession = {
+    questionIds,
+    modeLabel,
+    options: {
+      ...options,
+      forceReplace: true,
+      expectedExistingSessionId: existing.session_id,
+      expectedExistingSessionVersion: existing.session_version ?? null,
+    },
+  };
+  if (els.sessionConflictBody) {
+    els.sessionConflictBody.innerHTML = `
+      <p class="helper-text" style="margin-bottom:8px;">
+        현재 진행 중인 퀴즈가 저장되어 있습니다. 새 퀴즈를 시작하면 기존 진행 상태와 미제출 답안이 교체됩니다.
+      </p>
+      <div class="banner warn" style="margin-bottom:0;font-size:0.84rem;">
+        <strong>기존 진행:</strong> ${escapeHtml(formatConciseSessionLabel(existing))}<br/>
+        <strong>기록된 선택/풀이:</strong> ${savedAnsCount}건
+      </div>
+    `;
+  }
+  openModal("session-conflict-modal");
+}
 
 async function startSession(questionIds, modeLabel = "퀴즈", options = {}) {
   if (!questionIds || questionIds.length === 0) {
     showToast("출제 가능한 문항이 없습니다.");
+    return;
+  }
+
+  // Protect existing unfinished active_session from silent overwrite (Codex §150 #3, §156 #2)
+  if (!options.forceReplace && hasUnfinishedActiveSession()) {
+    openSessionConflictModalFor(state.snapshot.settings.active_session, questionIds, modeLabel, options);
     return;
   }
 
@@ -1904,49 +2836,174 @@ async function startSession(questionIds, modeLabel = "퀴즈", options = {}) {
   const quizMode = options.quizMode === "mock" ? "mock" : "instant";
   const session = {
     session_id: createSessionId(),
+    session_version: 1,
     mode_label: modeLabel,
+    short_label: options.shortLabel || modeLabel,
     quiz_mode: quizMode,
     exam_id: options.examId ?? null,
     question_ids: validIds,
     question_revisions: questionRevisions,
+    point_map: options.pointMap || {},
+    total_points: options.totalPoints || validIds.length * 2,
+    part_counts: options.partCounts || {},
+    shortfalls: options.shortfalls || [],
+    supplements: options.supplements || [],
     current_index: 0,
     started_at: getKstIsoNow(),
-    started_ms: Date.now(),
     mock_answers: {},
     mock_submitted: false,
-    mock_finished_ms: null,
     mock_summary: null,
     draft_choice: null,
+    draft_choices: {},
     results: {},
   };
 
-  await setSetting("active_session", session);
-  state.snapshot.settings.active_session = structuredClone(session);
+  // Atomic start/replace check against live IndexedDB active_session (Codex §156 #2)
+  const startRes = await startActiveSessionAtomic({
+    nextSession: session,
+    expectedExistingSessionId: options.forceReplace ? options.expectedExistingSessionId ?? null : null,
+    expectedExistingSessionVersion: options.forceReplace ? options.expectedExistingSessionVersion ?? null : null,
+  });
+
+  if (startRes.status === "conflict") {
+    await refreshSnapshot();
+    showToast(startRes.reason || "다른 탭에서 퀴즈 진행 상태가 변경되어 다시 확인이 필요합니다.");
+    const liveExisting = startRes.session || state.snapshot?.settings?.active_session || null;
+    if (liveExisting && hasUnfinishedActiveSession()) {
+      openSessionConflictModalFor(liveExisting, questionIds, modeLabel, {
+        ...options,
+        forceReplace: false,
+      });
+    } else {
+      render();
+    }
+    return;
+  }
+
+  clearSummaryPrintSheet("session_start");
+  state.snapshot.settings.active_session = structuredClone(startRes.session);
   notifyDbChanged("session_start");
-  openQuizSession(session);
+  openQuizSession(startRes.session);
 }
 
-function openQuizSession(session) {
-  const idx = session.current_index || 0;
-  const prevRes = session.results?.[idx] || null;
-  const mockDraft = session.quiz_mode === "mock" ? session.mock_answers?.[idx] || null : null;
+async function resumeActiveQuizFromLatest() {
+  // Always read click-time live stored session (NEVER stale render-time closure; Codex §164 #1, §166 #2)
+  try {
+    await refreshSnapshot();
+    state.snapshotSyncError = null;
+  } catch {
+    if (state.snapshotSyncError) {
+      showToast("화면 조회에 실패해 최신 세션을 확인할 수 없습니다. '화면 다시 불러오기'를 눌러 주세요.");
+      render();
+      return;
+    }
+    // Fall back to latest in-memory snapshot if transient read fails during normal operation
+  }
+  const latestStored = state.snapshot?.settings?.active_session || null;
+  if (!latestStored && !state.quiz?.saveError) {
+    showToast("재개할 진행 중 퀴즈가 없습니다.");
+    render();
+    return;
+  }
+  openQuizSession(latestStored);
+}
+
+function openQuizSession(session, options = {}) {
+  clearSummaryPrintSheet("session_open");
+  if (!options.forceDiscardUnsaved && state.quiz?.session) {
+    const resumeDecision = resolveQuizResumeTarget({
+      localQuiz: state.quiz,
+      storedSession: session,
+      hasPendingSave: state.quizSync.hasPendingTasks(),
+    });
+    if (resumeDecision.mode === "preserve_unsaved_local") {
+      invalidateFinishConfirmModal();
+      if (state.quiz?.saveError) {
+        showToast("미저장 답안을 유지했습니다. '다시 저장하기'로 저장하거나 '미저장 버리기'를 선택해 주세요.");
+      }
+      setTab("quiz");
+      return;
+    }
+    if (resumeDecision.mode === "stored_superseded") {
+      showToast(resumeDecision.reason);
+      if (!resumeDecision.session) {
+        state.quizSync.bumpGeneration();
+        state.quiz = null;
+        setTab("study");
+        return;
+      }
+      session = resumeDecision.session;
+    } else if (resumeDecision.mode === "open_stored" && resumeDecision.session) {
+      session = resumeDecision.session;
+    }
+  }
+  if (!session) {
+    state.quizSync.bumpGeneration();
+    state.quiz = null;
+    setTab("study");
+    return;
+  }
+
+  invalidateFinishConfirmModal();
+  const pinnedGen = state.quizSync.bumpGeneration();
+  const hadLegacyDraft =
+    typeof session?.draft_choice === "string" && session.draft_choice.trim().length > 0;
+  const normalized = normalizeQuizSessionDrafts(structuredClone(session));
+  const idx = normalized.current_index;
+  const prevRes = normalized.results?.[idx] || null;
+  const mockDraft = normalized.quiz_mode === "mock" ? normalized.mock_answers?.[idx] || null : null;
+  const instantDraft = normalized.quiz_mode !== "mock" ? normalized.draft_choices?.[idx] || null : null;
 
   state.quiz = {
-    session: structuredClone({
-      quiz_mode: "instant",
-      mock_answers: {},
-      mock_submitted: false,
-      results: {},
-      ...session,
-    }),
-    selectedChoice: prevRes?.selectedChoiceId || mockDraft || session.draft_choice || null,
+    session: normalized,
+    syncGen: pinnedGen,
+    selectedChoice: prevRes?.selectedChoiceId || mockDraft || instantDraft || null,
     struckChoices: new Set(),
     revealed: Boolean(prevRes),
     checkedKeywords: new Set(),
     busy: false,
+    saveError: null,
   };
+
+  // Persist one-time legacy draft_choice migration through generation-pinned queue (Codex §152 #1, §156 #3, §158 #1, §160 #2)
+  if (hadLegacyDraft) {
+    const pinnedRef = normalized;
+    state.quizSync.enqueue(pinnedGen, async () => {
+      if (!state.quiz || state.quiz.session !== pinnedRef || state.quizSync.isAborted(pinnedGen)) {
+        return { ok: false, status: "stale" };
+      }
+      try {
+        const res = await saveActiveSessionAtomic({
+          expectedSessionId: pinnedRef.session_id,
+          expectedSessionVersion: pinnedRef.session_version ?? null,
+          nextSession: { ...pinnedRef, draft_choice: null },
+        });
+        if (res.status === "conflict") {
+          state.quizSync.markAborted(pinnedGen, "conflict");
+          await handleSessionSyncConflict(res);
+          return { ok: false, status: "conflict", res };
+        }
+        if (
+          res.status === "saved" &&
+          state.quiz &&
+          state.quiz.session === pinnedRef &&
+          !state.quizSync.isAborted(pinnedGen)
+        ) {
+          pinnedRef.session_version = res.session.session_version;
+          pinnedRef.draft_choice = null;
+          state.quiz.saveError = null;
+          state.snapshot.settings.active_session = structuredClone(res.session);
+          notifyDbChanged("session_update");
+          return { ok: true, status: "saved", session: res.session };
+        }
+        return { ok: false, status: "stale" };
+      } catch (err) {
+        handleTransientQuizSaveError(pinnedGen, pinnedRef, err);
+        return { ok: false, status: "error", error: err };
+      }
+    });
+  }
   setTab("quiz");
-  startQuizTimerIfNeeded();
 }
 
 function getCurrentQuestionWithGuard() {
@@ -1958,9 +3015,17 @@ function getCurrentQuestionWithGuard() {
   const progress = question ? state.snapshot.progressMap.get(question.id) || null : null;
 
   if (!Number.isInteger(pinnedRevision) || pinnedRevision < 1) {
-    if (state.snapshot?.settings?.active_session !== null) {
-      state.snapshot.settings.active_session = null;
-      setSetting("active_session", null).catch(() => {});
+    if (state.snapshot?.settings?.active_session?.session_id === session.session_id) {
+      clearActiveSessionAtomic({
+        expectedSessionId: session.session_id,
+        expectedSessionVersion: session.session_version ?? null,
+      })
+        .then((res) => {
+          if (res.status === "cleared") {
+            state.snapshot.settings.active_session = null;
+          }
+        })
+        .catch(() => {});
     }
     return {
       qid,
@@ -1990,64 +3055,244 @@ function getCurrentQuestionWithGuard() {
   }
 
   const pack = question ? state.snapshot.packMap?.get(question._pack_id) : null;
-  const isPersonalCertZip =
-    pack?.pack_format === "standard_cert_zip" || question?._pack_format === "standard_cert_zip";
-
-  let guard;
-  if (!question) {
-    guard = { eligible: false, code: "QUESTION_MISSING", reason: "문항을 찾을 수 없습니다." };
-  } else if (isPersonalCertZip) {
-    const tombKey = `${question.id}::${question.revision || 1}`;
-    if (state.snapshot.tombstoneKeys?.has(tombKey)) {
-      guard = { eligible: false, code: "TOMBSTONED", reason: "사용 중지된 문항입니다." };
-    } else if (isRevisionReported(progress, question.revision || 1)) {
-      guard = { eligible: false, code: "LOCAL_REPORTED", reason: "오류 신고되어 숨김 처리된 문항입니다." };
-    } else {
-      guard = { eligible: true, code: "OK", reason: "출제 가능" };
-    }
-  } else {
-    guard = checkQuestionEligibility(question, {
-      tombstoneKeys: state.snapshot.tombstoneKeys,
-      progress,
-      passageMap: state.snapshot.passageMap,
-      mediaKeys: state.snapshot.mediaKeys,
-      todayKst: getKstDateString(),
-      tombstoneMeta: state.snapshot.tombstoneMeta,
-      targetStandardsByExam: state.snapshot.targetStandardsByExam,
-    });
-  }
+  const guard = !question
+    ? { eligible: false, code: "QUESTION_MISSING", reason: "문항을 찾을 수 없습니다." }
+    : evaluateQuestionEligibility(question, pack, {
+        tombstoneKeys: state.snapshot.tombstoneKeys,
+        progress,
+        passageMap: state.snapshot.passageMap,
+        mediaKeys: state.snapshot.mediaKeys,
+        todayKst: getKstDateString(),
+        tombstoneMeta: state.snapshot.tombstoneMeta,
+        targetStandardsByExam: state.snapshot.targetStandardsByExam,
+      });
 
   return { qid, question, progress, pinnedRevision, guard };
 }
 
+async function handleSessionSyncConflict(conflictRes) {
+  invalidateFinishConfirmModal();
+  state.quizSync.bumpGeneration();
+  showToast(conflictRes?.reason || "다른 탭에서 퀴즈 상태가 변경되어 최신 상태로 복귀했습니다.");
+  await refreshSnapshot();
+  const latest = state.snapshot?.settings?.active_session || null;
+
+  // Never hijack user back to Quiz tab if they already moved to Home/Settings (Codex §158 #2)
+  if (state.tab !== "quiz") {
+    state.quiz = null;
+    render();
+    return;
+  }
+
+  if (
+    latest &&
+    state.quiz?.session?.session_id &&
+    latest.session_id === state.quiz.session.session_id
+  ) {
+    openQuizSession(latest);
+    return;
+  }
+  state.quiz = null;
+  setTab("study");
+}
+
+function handleTransientQuizSaveError(pinnedGen, pinnedRef, err) {
+  state.quizSync.markAborted(pinnedGen, "error", err);
+  invalidateFinishConfirmModal();
+  if (state.quiz && state.quiz.session === pinnedRef) {
+    state.quiz.saveError =
+      err?.message || "임시 저장 중 오류가 발생했습니다. 선택한 답안이 아직 저장되지 않았습니다.";
+    showToast("임시 저장 실패: 상단 '다시 저장하기'로 저장 상태를 복구해 주세요.");
+    if (state.tab === "quiz") render();
+  }
+}
+
+async function handleRetryQuizSave() {
+  if (!state.quiz || state.quiz.busy) return;
+  const pinnedRef = state.quiz.session;
+  state.quiz.busy = true;
+  render();
+  try {
+    const rec = await recoverQuizSaveFromTransientError({
+      syncController: state.quizSync,
+      localSession: pinnedRef,
+      loadStoredSession: async () => {
+        await refreshSnapshot();
+        return state.snapshot?.settings?.active_session || null;
+      },
+      saveSession: saveActiveSessionAtomic,
+    });
+    if (rec.status === "conflict") {
+      state.quiz.busy = false;
+      await handleSessionSyncConflict(rec);
+      return;
+    }
+    if (rec.status === "load_error") {
+      if (state.quiz && state.quiz.session === pinnedRef) {
+        state.quiz.saveError =
+          rec.error?.message || "저장소 상태 조회에 실패했습니다. 다시 저장하기를 눌러 재시도해 주세요.";
+        showToast("저장소 조회에 실패했습니다. 미저장 상태를 유지합니다.");
+      }
+      return;
+    }
+    if (rec.status === "saved" && state.quiz && state.quiz.session === pinnedRef) {
+      pinnedRef.session_version = rec.session.session_version;
+      pinnedRef.draft_choice = null;
+      state.quiz.syncGen = rec.freshGen;
+      state.quiz.saveError = null;
+      state.snapshot.settings.active_session = structuredClone(rec.session);
+      notifyDbChanged("session_update");
+      showToast("임시 저장이 복구되었습니다. 이어서 풀이하거나 채점할 수 있습니다.");
+      return;
+    }
+    if (state.quiz && state.quiz.session === pinnedRef) {
+      state.quiz.saveError =
+        rec.error?.message || "저장에 다시 실패했습니다. 저장 공간을 확인한 뒤 다시 시도해 주세요.";
+      showToast("재저장에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+    }
+  } catch (err) {
+    if (state.quiz && state.quiz.session === pinnedRef) {
+      state.quiz.saveError =
+        err?.message || "재저장 처리 중 오류가 발생했습니다. 다시 시도해 주세요.";
+      showToast("재저장 중 오류가 발생했습니다. 미저장 상태를 유지합니다.");
+    }
+  } finally {
+    if (state.quiz) {
+      state.quiz.busy = false;
+      render();
+    }
+    flushDeferredCrossTabSyncIfNeeded();
+  }
+}
+
+async function handleDiscardUnsavedQuiz() {
+  if (!state.quiz || state.quiz.busy) return;
+  state.quiz.busy = true;
+  render();
+  try {
+    await refreshSnapshot();
+    const stored = state.snapshot?.settings?.active_session || null;
+    state.quiz.busy = false;
+    if (stored) {
+      showToast("미저장 변경을 버리고 마지막 저장본을 불러왔습니다.");
+      openQuizSession(stored, { forceDiscardUnsaved: true });
+    } else {
+      state.quizSync.bumpGeneration();
+      state.quiz = null;
+      showToast("미저장 상태를 정리했습니다.");
+      setTab("study");
+    }
+  } catch (err) {
+    if (state.quiz) {
+      state.quiz.busy = false;
+      showToast(`저장본을 불러오지 못했습니다: ${err?.message || "저장소 오류"}`);
+      render();
+    }
+  } finally {
+    flushDeferredCrossTabSyncIfNeeded();
+  }
+}
+
 async function persistActiveQuizSession() {
-  if (!state.quiz) return;
-  await setSetting("active_session", state.quiz.session);
-  state.snapshot.settings.active_session = structuredClone(state.quiz.session);
+  if (!state.quiz) return { ok: true, status: "noop" };
+  const pinnedRef = state.quiz.session;
+  const pinnedGen = state.quizSync.getGeneration();
+  if (state.quiz.saveError || state.quizSync.hasSaveError(pinnedGen)) {
+    showToast("미저장 상태입니다. 상단 '다시 저장하기'를 눌러 저장을 복구해 주세요.");
+    return { ok: false, status: "error" };
+  }
+  return state.quizSync.enqueue(pinnedGen, async () => {
+    if (!state.quiz || state.quiz.session !== pinnedRef || state.quizSync.isAborted(pinnedGen)) {
+      return { ok: false, status: "stale" };
+    }
+    try {
+      // Always read the LATEST in-memory fields on the same pinned session object
+      const res = await saveActiveSessionAtomic({
+        expectedSessionId: pinnedRef.session_id,
+        expectedSessionVersion: pinnedRef.session_version ?? null,
+        nextSession: { ...pinnedRef, draft_choice: null },
+      });
+      if (res.status === "conflict") {
+        state.quizSync.markAborted(pinnedGen, "conflict");
+        await handleSessionSyncConflict(res);
+        return { ok: false, status: "conflict", res };
+      }
+      if (
+        res.status === "saved" &&
+        state.quiz &&
+        state.quiz.session === pinnedRef &&
+        !state.quizSync.isAborted(pinnedGen)
+      ) {
+        pinnedRef.session_version = res.session.session_version;
+        pinnedRef.draft_choice = null;
+        state.quiz.saveError = null;
+        state.snapshot.settings.active_session = structuredClone(res.session);
+        notifyDbChanged("session_update");
+        return { ok: true, status: "saved", session: res.session };
+      }
+      return { ok: false, status: "stale" };
+    } catch (err) {
+      handleTransientQuizSaveError(pinnedGen, pinnedRef, err);
+      return { ok: false, status: "error", error: err };
+    }
+  });
 }
 
 async function handleSubmitInstantAnswer(result, gradingMode, selectedChoiceId = null) {
   if (!state.quiz || state.quiz.busy) return;
-  const ctx = getCurrentQuestionWithGuard();
-  if (!ctx || !ctx.question) return;
+  if (state.quiz.saveError || state.quizSync.hasSaveError()) {
+    showToast("미저장 상태입니다. 상단 '다시 저장하기'를 눌러 복구한 뒤 채점해 주세요.");
+    return;
+  }
+  // Lock ALL new inputs/navigation/submits IMMEDIATELY BEFORE draining save queue (Codex §160 #1)
+  const pinnedRef = state.quiz.session;
+  const pinnedGen = state.quizSync.getGeneration();
+  const pinnedIdx = pinnedRef.current_index;
+  const pinnedQid = pinnedRef.question_ids[pinnedIdx];
 
   state.quiz.busy = true;
   render();
 
   try {
-    const idx = state.quiz.session.current_index;
-    const pinnedRevision = state.quiz.session.question_revisions?.[ctx.question.id] || 1;
+    const flush = await state.quizSync.flushFor(pinnedGen);
+    if (
+      !flush.ok ||
+      !state.quiz ||
+      state.quiz.session !== pinnedRef ||
+      state.quizSync.getGeneration() !== pinnedGen ||
+      state.quiz.session.current_index !== pinnedIdx ||
+      state.quiz.session.question_ids[pinnedIdx] !== pinnedQid
+    ) {
+      if (flush.status === "error") {
+        showToast("임시 저장 오류가 발생해 채점을 중단했습니다. '다시 저장하기' 후 재시도해 주세요.");
+      }
+      return;
+    }
+
+    if (gradingMode === "auto_mcq" && selectedChoiceId !== state.quiz.selectedChoice) {
+      return;
+    }
+
+    const ctx = getCurrentQuestionWithGuard();
+    if (!ctx || !ctx.question || ctx.question.id !== pinnedQid) return;
+
+    const idx = pinnedIdx;
+    const pinnedRevision = pinnedRef.question_revisions?.[ctx.question.id] || 1;
+    const nextDrafts = { ...(pinnedRef.draft_choices || {}) };
+    delete nextDrafts[idx];
     const candidateSession = {
-      ...state.quiz.session,
+      ...pinnedRef,
       draft_choice: null,
+      draft_choices: nextDrafts,
       results: {
-        ...state.quiz.session.results,
+        ...pinnedRef.results,
         [idx]: { result, selectedChoiceId, gradingMode, revision: pinnedRevision },
       },
     };
 
     const res = await recordSubmissionAtomic({
-      sessionId: state.quiz.session.session_id,
+      sessionId: pinnedRef.session_id,
+      expectedSessionVersion: pinnedRef.session_version ?? null,
       itemIndex: idx,
       questionId: ctx.question.id,
       expectedRevision: pinnedRevision,
@@ -2057,7 +3302,12 @@ async function handleSubmitInstantAnswer(result, gradingMode, selectedChoiceId =
       activeSessionUpdate: candidateSession,
     });
 
-    if (res.status === "invalid_session") {
+    if (res.status === "conflict") {
+      state.quiz.busy = false;
+      await handleSessionSyncConflict(res);
+      return;
+    } else if (res.status === "invalid_session") {
+      state.quizSync.bumpGeneration();
       state.quiz = null;
       await refreshSnapshot();
       showToast(res.guard.reason);
@@ -2078,6 +3328,8 @@ async function handleSubmitInstantAnswer(result, gradingMode, selectedChoiceId =
       return;
     } else if (res.status === "saved") {
       state.quiz.session = res.session || candidateSession;
+      state.quiz.syncGen = state.quizSync.bumpGeneration();
+      state.quiz.saveError = null;
       state.quiz.selectedChoice = res.log.selected_choice_id;
       state.quiz.revealed = true;
       notifyDbChanged("submission");
@@ -2091,54 +3343,97 @@ async function handleSubmitInstantAnswer(result, gradingMode, selectedChoiceId =
       state.quiz.busy = false;
       render();
     }
+    flushDeferredCrossTabSyncIfNeeded();
   }
 }
 
 async function handleBulkMockSubmit() {
   if (!state.quiz || state.quiz.busy) return;
-  const sess = state.quiz.session;
-  if (sess.quiz_mode !== "mock" || sess.mock_submitted) return;
-
-  const total = sess.question_ids.length;
-  const answeredCount = Object.values(sess.mock_answers || {}).filter(Boolean).length;
-  if (answeredCount < total) {
-    const ok = confirm(
-      `총 ${total}문항 중 ${answeredCount}문항만 선택했습니다. 미선택 ${total - answeredCount}문항은 오답 처리됩니다. 지금 일괄 채점할까요?`
-    );
-    if (!ok) return;
+  if (state.quiz.saveError || state.quizSync.hasSaveError()) {
+    showToast("미저장 상태입니다. 상단 '다시 저장하기'를 눌러 복구한 뒤 제출해 주세요.");
+    return;
   }
+  // Lock ALL new inputs/navigation IMMEDIATELY BEFORE draining save queue (Codex §160 #1)
+  const pinnedRef = state.quiz.session;
+  const pinnedGen = state.quizSync.getGeneration();
+  if (pinnedRef.quiz_mode !== "mock" || pinnedRef.mock_submitted) return;
 
   state.quiz.busy = true;
   render();
 
   try {
-    const finishedMs = Date.now();
+    const flush = await state.quizSync.flushFor(pinnedGen);
+    if (
+      !flush.ok ||
+      !state.quiz ||
+      state.quiz.session !== pinnedRef ||
+      state.quizSync.getGeneration() !== pinnedGen
+    ) {
+      if (flush.status === "error") {
+        showToast("임시 저장 오류가 발생해 일괄 채점을 중단했습니다. '다시 저장하기' 후 재시도해 주세요.");
+      }
+      return;
+    }
+
+    const sess = pinnedRef;
+    const total = sess.question_ids.length;
+    const answeredCount = Object.values(sess.mock_answers || {}).filter(Boolean).length;
+    if (answeredCount < total) {
+      const ok = confirm(
+        `총 ${total}문항 중 ${answeredCount}문항만 선택했습니다. 미응답 ${total - answeredCount}문항은 오답 처리됩니다. 지금 일괄 채점할까요?`
+      );
+      if (!ok) return;
+      if (!state.quiz || state.quiz.session !== pinnedRef || state.quizSync.getGeneration() !== pinnedGen) {
+        return;
+      }
+    }
+
     const updatedSession = {
       ...sess,
-      mock_finished_ms: finishedMs,
+      draft_choice: null,
       mock_submitted: true,
     };
-    const bulkRes = await recordMockSubmissionBulkAtomic({
+    const graded = await recordMockSubmissionBulkAtomic({
       sessionId: sess.session_id,
+      expectedSessionVersion: sess.session_version ?? null,
       questionIds: sess.question_ids,
       questionRevisions: sess.question_revisions,
+      pointMap: sess.point_map || {},
+      examId: sess.exam_id || "kh-advanced",
       mockAnswers: sess.mock_answers || {},
       activeSessionUpdate: updatedSession,
     });
 
-    state.quiz.session = {
-      ...updatedSession,
-      results: bulkRes.results,
-      mock_summary: {
-        total: bulkRes.total,
-        correctCount: bulkRes.correctCount,
-        wrongCount: bulkRes.wrongCount,
-        unansweredCount: bulkRes.unansweredCount,
-        accuracy: bulkRes.accuracy,
-        elapsedSec: Math.max(0, Math.floor((finishedMs - (sess.started_ms || finishedMs)) / 1000)),
-      },
-    };
-    await persistActiveQuizSession();
+    if (graded.status === "blocked") {
+      showToast(`채점 중단 (${graded.code}): ${graded.reason}`);
+      await refreshSnapshot();
+      return;
+    }
+
+    if (graded.status === "conflict") {
+      state.quiz.busy = false;
+      await handleSessionSyncConflict(graded);
+      return;
+    }
+
+    if (graded.status === "duplicate" && graded.hasCompletedSession && graded.session) {
+      state.quiz.session = structuredClone(graded.session);
+      state.quiz.syncGen = state.quizSync.bumpGeneration();
+      state.quiz.saveError = null;
+      await refreshSnapshot();
+      const curIdx = state.quiz.session.current_index;
+      const curRes = state.quiz.session.results?.[curIdx];
+      state.quiz.selectedChoice = curRes?.selectedChoiceId || null;
+      state.quiz.revealed = true;
+      showToast("이미 채점 완료된 모의고사입니다. 기존 채점 결과를 유지했습니다.");
+      return;
+    }
+
+    // Committed atomically by recordMockSubmissionBulkAtomic — no redundant post-commit write (Codex §152 #4)
+    clearSummaryPrintSheet("mock_submit");
+    state.quiz.session = structuredClone(graded.session);
+    state.quiz.syncGen = state.quizSync.bumpGeneration();
+    state.quiz.saveError = null;
     notifyDbChanged("mock_submit");
     await refreshSnapshot();
 
@@ -2146,9 +3441,8 @@ async function handleBulkMockSubmit() {
     const curRes = state.quiz.session.results?.[curIdx];
     state.quiz.selectedChoice = curRes?.selectedChoiceId || null;
     state.quiz.revealed = true;
-    clearQuizTimer();
     showToast(
-      `모의고사 채점 완료: ${bulkRes.correctCount} / ${bulkRes.total} (${bulkRes.accuracy}%)`
+      `채점 완료: ${graded.score}/${graded.maxPoints}점${graded.grade ? ` (${graded.grade})` : ""}`
     );
   } catch (err) {
     showToast(`일괄 채점 실패: ${err.message}`);
@@ -2158,41 +3452,271 @@ async function handleBulkMockSubmit() {
       render();
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
+    flushDeferredCrossTabSyncIfNeeded();
   }
+}
+
+async function finishQuizSessionNow(message = "퀴즈를 완료했습니다.", pinnedTarget = null) {
+  if (state.quiz?.busy) return;
+  const isBlockedAbandon = pinnedTarget?.mode === "blocked_abandon";
+  const pinnedRef = pinnedTarget?.sessionRef || state.quiz?.session || null;
+  const pinnedGen = pinnedTarget?.syncGen ?? state.quizSync.getGeneration();
+  const pinnedId = pinnedTarget?.sessionId || pinnedRef?.session_id || null;
+
+  if (!pinnedRef || !pinnedId) {
+    // Never blindly delete active_session when no target session exists; guard refreshSnapshot error too (Codex §156 #2, §164 #2)
+    invalidateFinishConfirmModal();
+    clearSummaryPrintSheet("session_finish");
+    state.quiz = null;
+    try {
+      await refreshSnapshot();
+      showToast(message);
+    } catch {
+      showToast(`${message} (화면 새로고침 일시 오류 — 다음 화면에서 자동 동기화됩니다.)`);
+    }
+    setTab("study");
+    return;
+  }
+
+  if (!isBlockedAbandon && (state.quiz?.saveError || state.quizSync.hasSaveError(pinnedGen))) {
+    invalidateFinishConfirmModal();
+    showToast("미저장 상태입니다. 상단 '다시 저장하기'를 눌러 복구한 뒤 종료해 주세요.");
+    return;
+  }
+
+  // Lock inputs IMMEDIATELY BEFORE draining save queue (Codex §160 #1)
+  if (state.quiz) {
+    state.quiz.busy = true;
+    render();
+  }
+
+  try {
+    if (isBlockedAbandon && (state.quiz?.saveError || state.quizSync.hasSaveError(pinnedGen))) {
+      state.quizSync.markAborted(pinnedGen, "blocked_abandon");
+      await state.quizSync.flushFor(pinnedGen);
+    } else {
+      const flush = await state.quizSync.flushFor(pinnedGen);
+      if (
+        !flush.ok ||
+        !state.quiz ||
+        state.quiz.session !== pinnedRef ||
+        state.quiz.session.session_id !== pinnedId ||
+        state.quizSync.getGeneration() !== pinnedGen
+      ) {
+        invalidateFinishConfirmModal();
+        if (flush.status === "error") {
+          showToast("임시 저장 오류가 발생해 종료를 취소했습니다. '다시 저장하기' 후 재시도해 주세요.");
+        }
+        return;
+      }
+    }
+
+    let clearRes;
+    try {
+      clearRes = await clearActiveSessionAtomic({
+        expectedSessionId: pinnedRef.session_id,
+        expectedSessionVersion: pinnedRef.session_version ?? null,
+      });
+    } catch (delErr) {
+      invalidateFinishConfirmModal();
+      showToast(`퀴즈 종료 저장에 실패했습니다(${delErr?.message || "저장소 오류"}). 다시 시도해 주세요.`);
+      return;
+    }
+
+    if (clearRes.status === "conflict") {
+      if (state.quiz) state.quiz.busy = false;
+      await handleSessionSyncConflict(clearRes);
+      return;
+    }
+
+    // Deletion succeeded -> mark session cleared IMMEDIATELY before post-delete UI refresh (Codex §162 #2)
+    state.quizSync.bumpGeneration();
+    invalidateFinishConfirmModal();
+    clearSummaryPrintSheet("session_finish");
+    state.snapshot.settings.active_session = null;
+    state.quiz = null;
+    notifyDbChanged("session_finish");
+
+    try {
+      await refreshSnapshot();
+      showToast(message);
+    } catch {
+      showToast(`${message} (화면 새로고침 일시 오류 — 세션은 정상 종료되었습니다.)`);
+    }
+    setTab("study");
+  } catch (err) {
+    invalidateFinishConfirmModal();
+    showToast(`퀴즈 종료 중 오류가 발생했습니다: ${err?.message || "저장소 오류"}`);
+  } finally {
+    if (state.quiz) {
+      state.quiz.busy = false;
+      render();
+    }
+    flushDeferredCrossTabSyncIfNeeded();
+  }
+}
+
+function exitBlockedQuizPreservingProgress() {
+  if (!state.quiz || state.quiz.busy) return;
+  invalidateFinishConfirmModal();
+  const isSubmittedMock =
+    state.quiz.session?.quiz_mode === "mock" && state.quiz.session?.mock_submitted === true;
+  if (!isSubmittedMock && !state.quiz.saveError && !state.quizSync.hasSaveError() && !state.quizSync.hasPendingTasks()) {
+    const storedSnap = state.snapshot?.settings?.active_session || null;
+    const localSess = state.quiz.session;
+    const alreadySynced =
+      storedSnap &&
+      storedSnap.session_id === localSess.session_id &&
+      Number(storedSnap.current_index || 0) === Number(localSess.current_index || 0) &&
+      JSON.stringify(storedSnap.draft_choices || {}) === JSON.stringify(localSess.draft_choices || {}) &&
+      JSON.stringify(storedSnap.mock_answers || {}) === JSON.stringify(localSess.mock_answers || {});
+    if (!alreadySynced) {
+      persistActiveQuizSession().catch(() => {});
+    }
+  }
+  showToast("진행 상태와 답안을 보존하고 퀴즈 목록으로 돌아왔습니다.");
+  setTab("study");
+}
+
+function openBlockedQuizExitFlow(guard = null) {
+  if (!state.quiz || state.quiz.busy) return;
+  const sess = state.quiz.session;
+  if (sess.quiz_mode === "mock" && sess.mock_submitted) {
+    finishQuizSessionNow("퀴즈를 종료했습니다.");
+    return;
+  }
+
+  const isPendingMock = sess.quiz_mode === "mock" && !sess.mock_submitted;
+  const savedCount = isPendingMock
+    ? Object.values(sess.mock_answers || {}).filter(Boolean).length
+    : Object.keys(sess.results || {}).length +
+      Object.values(sess.draft_choices || {}).filter(Boolean).length;
+  const codeText = guard?.code || "BLOCKED";
+  const reasonText = guard?.reason || "문항을 불러올 수 없거나 출제 기준이 변경되었습니다.";
+
+  state.pendingUngradedIndex = -1;
+  state.pendingFinishTarget = {
+    mode: "blocked_abandon",
+    sessionRef: sess,
+    sessionId: sess.session_id,
+    syncGen: state.quizSync.getGeneration(),
+    guardCode: codeText,
+  };
+
+  if (els.quizFinishModalTitle) {
+    els.quizFinishModalTitle.textContent = isPendingMock
+      ? "출제 차단 · 모의고사 포기 확인"
+      : "출제 차단 · 퀴즈 포기 확인";
+  }
+  if (els.quizFinishBody) {
+    els.quizFinishBody.innerHTML = `
+      <p class="helper-text" style="margin-bottom:8px;">
+        현재 문항이 <strong>출제 차단 (${escapeHtml(codeText)})</strong> 상태여서 일괄 채점·제출을 진행할 수 없습니다.
+      </p>
+      <div class="banner warn" style="margin-bottom:0;font-size:0.84rem;">
+        <strong>사유:</strong> ${escapeHtml(reasonText)}<br/>
+        <strong>현재 저장된 선택/풀이:</strong> ${savedCount}건<br/>
+        <strong>포기·종료 시:</strong> 채점·제출 없이 현재 진행 세션만 종료하며 채점 기록이나 오답노트에 추가되지 않습니다.<br/>
+        답안을 유지한 채 나중에 이어서 확인하려면 <strong>'진행 상태 보존하고 돌아가기'</strong> 또는 <strong>'취소'</strong>를 선택하세요.
+      </div>
+    `;
+  }
+  if (els.btnFinishGotoUngraded) {
+    els.btnFinishGotoUngraded.textContent = "진행 상태 보존하고 돌아가기";
+  }
+  if (els.btnFinishForceEnd) {
+    els.btnFinishForceEnd.textContent = isPendingMock
+      ? "진행 포기하고 모의고사 종료 (채점 없음)"
+      : "진행 포기하고 퀴즈 종료 (채점 없음)";
+  }
+  openModal("quiz-finish-modal");
 }
 
 async function moveQuizIndex(delta) {
   if (!state.quiz || state.quiz.busy) return;
   const sess = state.quiz.session;
+  const isSubmittedMock = sess.quiz_mode === "mock" && sess.mock_submitted;
+  if (!isSubmittedMock && (state.quiz.saveError || state.quizSync.hasSaveError())) {
+    showToast("미저장 상태입니다. 상단 '다시 저장하기'를 눌러 복구한 뒤 이동해 주세요.");
+    return;
+  }
   const nextIdx = sess.current_index + delta;
   if (nextIdx < 0) return;
 
   if (nextIdx >= sess.question_ids.length) {
-    if (sess.quiz_mode === "mock" && !sess.mock_submitted) {
+    const curCtx = getCurrentQuestionWithGuard();
+    const currentBlocked = !curCtx || !curCtx.guard?.eligible || !curCtx.question;
+    const boundaryAction = resolveQuizNextBoundaryAction({
+      quizMode: sess.quiz_mode,
+      mockSubmitted: Boolean(sess.mock_submitted),
+      currentBlocked,
+    });
+    if (boundaryAction === "blocked_exit") {
+      openBlockedQuizExitFlow(curCtx?.guard || null);
+      return;
+    }
+    if (boundaryAction === "bulk_mock_submit") {
       await handleBulkMockSubmit();
       return;
     }
-    await setSetting("active_session", null);
-    state.snapshot.settings.active_session = null;
-    state.quiz = null;
-    clearQuizTimer();
-    notifyDbChanged("session_finish");
-    await refreshSnapshot();
-    showToast("퀴즈를 완료했습니다.");
-    setTab("study");
+    // Guard instant practice completion when ungraded questions remain (Codex §152 #2, §158 #1)
+    if (boundaryAction === "instant_finish_check") {
+      const info = getInstantSessionUngradedInfo(sess);
+      if (info.ungradedCount > 0) {
+        state.pendingUngradedIndex = info.firstUngradedIndex;
+        state.pendingFinishTarget = {
+          mode: "instant_ungraded",
+          sessionRef: sess,
+          sessionId: sess.session_id,
+          syncGen: state.quizSync.getGeneration(),
+        };
+        const previewNums = info.ungradedIndices
+          .slice(0, 8)
+          .map((i) => `${i + 1}번`)
+          .join(", ");
+        const extraNums = info.ungradedIndices.length > 8 ? ` 외 ${info.ungradedIndices.length - 8}건` : "";
+        if (els.quizFinishModalTitle) {
+          els.quizFinishModalTitle.textContent = "미채점 문항이 남아 있습니다";
+        }
+        if (els.quizFinishBody) {
+          els.quizFinishBody.innerHTML = `
+            <p class="helper-text" style="margin-bottom:8px;">
+              총 <strong>${info.total}문항</strong> 중 <strong>${info.gradedCount}문항</strong>만 채점되었고,
+              <strong>${info.ungradedCount}문항</strong>이 아직 미채점 상태입니다.
+            </p>
+            <div class="banner warn" style="margin-bottom:0;font-size:0.84rem;">
+              <strong>미채점 문항:</strong> ${escapeHtml(previewNums + extraNums)}<br/>
+              지금 종료하면 진행 중인 세션과 미채점 임시 선택이 삭제됩니다.
+            </div>
+          `;
+        }
+        if (els.btnFinishGotoUngraded) {
+          els.btnFinishGotoUngraded.textContent = `미채점 문항으로 이동 (${info.firstUngradedIndex + 1}번)`;
+        }
+        if (els.btnFinishForceEnd) {
+          els.btnFinishForceEnd.textContent = "미채점 남기고 퀴즈 종료";
+        }
+        openModal("quiz-finish-modal");
+        return;
+      }
+    }
+    await finishQuizSessionNow("퀴즈를 완료했습니다.");
     return;
   }
 
   sess.current_index = nextIdx;
-  sess.draft_choice = null;
   const prevRes = sess.results?.[nextIdx] || null;
   const mockDraft = sess.quiz_mode === "mock" && !sess.mock_submitted ? sess.mock_answers?.[nextIdx] || null : null;
-  state.quiz.selectedChoice = prevRes?.selectedChoiceId || mockDraft || null;
+  const instantDraft = sess.quiz_mode !== "mock" ? sess.draft_choices?.[nextIdx] || null : null;
+  state.quiz.selectedChoice = prevRes?.selectedChoiceId || mockDraft || instantDraft || null;
   state.quiz.struckChoices = new Set();
   state.quiz.checkedKeywords = new Set();
   state.quiz.revealed = Boolean(prevRes);
 
-  await persistActiveQuizSession();
+  if (!(sess.quiz_mode === "mock" && sess.mock_submitted)) {
+    const saveRes = await persistActiveQuizSession();
+    if (saveRes?.ok === false) return;
+  }
   render();
   window.scrollTo({ top: 0, behavior: "instant" });
 }
@@ -2200,17 +3724,26 @@ async function moveQuizIndex(delta) {
 async function jumpToQuizIndex(targetIdx) {
   if (!state.quiz || state.quiz.busy) return;
   const sess = state.quiz.session;
+  const isSubmittedMock = sess.quiz_mode === "mock" && sess.mock_submitted;
+  if (!isSubmittedMock && (state.quiz.saveError || state.quizSync.hasSaveError())) {
+    closeModal("jump-modal");
+    showToast("미저장 상태입니다. 상단 '다시 저장하기'를 눌러 복구한 뒤 이동해 주세요.");
+    return;
+  }
   if (!Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx >= sess.question_ids.length) return;
   closeModal("jump-modal");
   sess.current_index = targetIdx;
-  sess.draft_choice = null;
   const prevRes = sess.results?.[targetIdx] || null;
   const mockDraft = sess.quiz_mode === "mock" && !sess.mock_submitted ? sess.mock_answers?.[targetIdx] || null : null;
-  state.quiz.selectedChoice = prevRes?.selectedChoiceId || mockDraft || null;
+  const instantDraft = sess.quiz_mode !== "mock" ? sess.draft_choices?.[targetIdx] || null : null;
+  state.quiz.selectedChoice = prevRes?.selectedChoiceId || mockDraft || instantDraft || null;
   state.quiz.struckChoices = new Set();
   state.quiz.checkedKeywords = new Set();
   state.quiz.revealed = Boolean(prevRes);
-  await persistActiveQuizSession();
+  if (!(sess.quiz_mode === "mock" && sess.mock_submitted)) {
+    const saveRes = await persistActiveQuizSession();
+    if (saveRes?.ok === false) return;
+  }
   render();
   window.scrollTo({ top: 0, behavior: "instant" });
 }
@@ -2252,19 +3785,21 @@ function openQuizJumpModal() {
   openModal("jump-modal");
 }
 
-function renderLadderExplanationHtml(question, submitted, linkedConcept) {
+function renderLadderExplanationHtml(question, submitted, linkedConcept, isBookmarked, isPinnedQ) {
   const exp = question.explanation || {};
   const isCorrect = submitted.result === "correct";
   const bannerLabel = isCorrect
     ? "정답입니다"
     : submitted.unanswered
-    ? "미선택 · 오답 처리 (오답노트 저장)"
-    : "오답입니다 · 오답노트에 자동 저장";
+    ? "미응답 · 오답노트 자동 등록"
+    : "오답입니다 · 오답노트 자동 등록";
 
-  const ansText =
+  const circled = { A: "①", B: "②", C: "③", D: "④", E: "⑤" };
+  const ansRaw =
     question.question_type === "mcq"
       ? question.answer?.correct_choice_id || "-"
       : question.answer?.model_answer || "-";
+  const ansText = circled[ansRaw] || ansRaw;
 
   let choiceNotesHtml = "";
   if (question.question_type === "mcq" && exp.choice_notes) {
@@ -2276,9 +3811,9 @@ function renderLadderExplanationHtml(question, submitted, linkedConcept) {
             const isAns = c.id === question.answer?.correct_choice_id;
             const noteText = exp.choice_notes[c.id] || "";
             if (!noteText) return "";
-            return `<p style="margin:5px 0;font-size:0.86rem;"><strong>${escapeHtml(c.id)}${
-              isAns ? " (정답)" : ""
-            }:</strong> ${escapeHtml(noteText)}</p>`;
+            return `<p style="margin:5px 0;font-size:0.86rem;"><strong>${escapeHtml(
+              circled[c.id] || c.id
+            )}${isAns ? " (정답)" : ""}:</strong> ${escapeHtml(noteText)}</p>`;
           })
           .join("")}
       </div>
@@ -2304,7 +3839,15 @@ function renderLadderExplanationHtml(question, submitted, linkedConcept) {
         }
       </div>
 
-      <!-- Ladder-style collapsed accordion (expanded ONLY when user taps) -->
+      <div class="card-action-bar" style="margin-top:8px;">
+        <button class="btn btn-secondary btn-xs" type="button" data-exp-bookmark="1">
+          ${isBookmarked ? "북마크됨 ★" : "북마크"}
+        </button>
+        <button class="btn btn-secondary btn-xs" type="button" data-exp-pin="1">
+          ${isPinnedQ ? "암기 요약 담김 ✓" : "암기 요약에 담기"}
+        </button>
+      </div>
+
       <details class="exp-ladder-accordion">
         <summary>해설 펼쳐보기</summary>
         <div class="exp-ladder-body">
@@ -2329,6 +3872,69 @@ function renderLadderExplanationHtml(question, submitted, linkedConcept) {
   `;
 }
 
+function renderMockResultReportHtml(ms) {
+  if (!ms) return "";
+  const safeWeakParts = Array.isArray(ms.weakParts)
+    ? ms.weakParts.filter((w) => w && typeof w === "object")
+    : [];
+  const safePartBreakdown = Array.isArray(ms.partBreakdown)
+    ? ms.partBreakdown.filter((r) => r && typeof r === "object")
+    : [];
+  const weakNames = safeWeakParts.map((w) => `${w.shortTitle}(${w.accuracy}%)`).join(", ");
+  return `
+    <section class="mock-result-banner">
+      <div style="font-size:0.82rem;font-weight:800;color:var(--primary);">실전 모의고사 채점 결과</div>
+      <div class="mock-grade-hero">
+        <div>
+          <div class="mock-score-big">${ms.score}점 <span style="font-size:0.9rem;font-weight:700;color:var(--text-muted);">/ ${ms.maxPoints}점</span></div>
+          <div class="muted" style="font-size:0.8rem;margin-top:2px;">
+            정답 ${ms.correctCount} · 오답 ${ms.wrongCount} · 미응답 ${ms.unansweredCount}
+          </div>
+        </div>
+        ${
+          ms.grade
+            ? `<span class="mock-grade-pill ${ms.passed ? "" : "fail"}">${escapeHtml(ms.grade)}</span>`
+            : ""
+        }
+      </div>
+
+      ${
+        weakNames
+          ? `<div class="pitfall-warm-box" style="margin:8px 0;padding:8px 10px;font-size:0.82rem;"><strong>취약 영역:</strong> ${escapeHtml(weakNames)}</div>`
+          : `<div class="banner success" style="margin:8px 0;padding:8px 10px;font-size:0.82rem;">전 영역 고르게 안정적인 성적을 기록했습니다.</div>`
+      }
+
+      ${
+        safePartBreakdown.length > 0
+          ? `
+            <details class="exp-ladder-accordion" style="margin-top:8px;">
+              <summary>시대 · 파트별 정답률 보기 (${safePartBreakdown.length}개 영역)</summary>
+              <div class="exp-ladder-body" style="padding:8px 10px;">
+                <div class="mock-part-grid">
+                  ${safePartBreakdown
+                    .map(
+                      (row) => `
+                        <div class="mock-part-row ${row.accuracy < 70 && row.wrong > 0 ? "weak" : ""}">
+                          <span style="font-weight:700;">${escapeHtml(row.shortTitle)}</span>
+                          <span>${row.correct}/${row.total} (${row.accuracy}%) · ${row.earnedPoints}/${row.maxPoints}점</span>
+                        </div>
+                      `
+                    )
+                    .join("")}
+                </div>
+              </div>
+            </details>
+          `
+          : ""
+      }
+
+      <div class="card-action-bar" style="margin-top:10px;">
+        <button id="btn-mock-goto-wrong" class="btn btn-secondary btn-xs" type="button">오답노트 확인 (${ms.wrongCount})</button>
+      </div>
+    </section>
+  `;
+}
+
 async function renderQuizView() {
   revokeObjectUrls();
   const ctx = getCurrentQuestionWithGuard();
@@ -2344,7 +3950,6 @@ async function renderQuizView() {
   const isPendingMock = isMock && !session.mock_submitted;
   const { question, progress, guard } = ctx;
 
-  // Update top bar progress & jump pill
   const pct = Math.round(((idx + 1) / Math.max(1, total)) * 100);
   els.quizProgressFill.style.width = `${pct}%`;
   els.headerJumpText.textContent = `${idx + 1} / ${total}`;
@@ -2352,18 +3957,65 @@ async function renderQuizView() {
 
   if (!guard.eligible || !question) {
     els.btnTopReport.classList.add("hidden");
+    els.btnTopBookmark.classList.add("hidden");
+    els.btnMockSubmitTop.classList.add("hidden");
+    const isLastBlocked = idx + 1 >= total;
     els.main.innerHTML = `
       <div class="card">
         <div class="banner danger"><strong>출제 차단 (${escapeHtml(guard.code)}):</strong> ${escapeHtml(guard.reason)}</div>
-        <button id="btn-quiz-skip" class="btn btn-primary btn-block" type="button">
-          ${idx + 1 < total ? "다음 문항으로 이동" : "퀴즈 종료"}
-        </button>
+        <p class="helper-text" style="margin:8px 0 12px;">
+          ${
+            isPendingMock
+              ? "차단된 문항이 포함된 미제출 모의고사는 일괄 제출·채점을 진행할 수 없습니다. 진행 상태를 보존한 채 돌아가거나 채점 없이 포기·종료할 수 있습니다."
+              : "이 문항은 출제가 차단되어 풀이·채점을 진행할 수 없습니다."
+          }
+        </p>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${
+            !isLastBlocked
+              ? `<button id="btn-quiz-skip" class="btn btn-primary btn-block" type="button">다음 문제로 이동</button>`
+              : ""
+          }
+          ${
+            idx > 0
+              ? `<button id="btn-quiz-blocked-prev" class="btn btn-secondary btn-block" type="button">이전 문제로 이동</button>`
+              : ""
+          }
+          <button id="btn-quiz-blocked-preserve-back" class="btn ${isLastBlocked ? "btn-primary" : "btn-secondary"} btn-block" type="button">
+            진행 상태 보존하고 돌아가기
+          </button>
+          <button id="btn-quiz-blocked-abandon" class="btn btn-secondary btn-block" type="button">
+            ${isPendingMock ? "채점 없이 모의고사 포기·종료" : "퀴즈 종료 (채점 없음)"}
+          </button>
+        </div>
       </div>
     `;
     els.quizBottomBar.innerHTML = "";
     document.getElementById("btn-quiz-skip")?.addEventListener("click", () => moveQuizIndex(1));
+    document.getElementById("btn-quiz-blocked-prev")?.addEventListener("click", () => moveQuizIndex(-1));
+    document.getElementById("btn-quiz-blocked-preserve-back")?.addEventListener("click", () => {
+      exitBlockedQuizPreservingProgress();
+    });
+    document.getElementById("btn-quiz-blocked-abandon")?.addEventListener("click", () => {
+      openBlockedQuizExitFlow(guard);
+    });
     return;
   }
+
+  const isBookmarked = isQuestionBookmarked(progress);
+  const isPinnedQ = isQuestionInManualSummary(progress);
+
+  els.btnTopBookmark.classList.remove("hidden");
+  els.btnTopBookmark.classList.toggle("fav-active", isBookmarked);
+  els.topBookmarkIco.innerHTML = `<use href="./icons/sprite.svg#icon-${isBookmarked ? "star-filled" : "star"}"/>`;
+  els.btnTopBookmark.onclick = async () => {
+    if (state.quiz?.busy) return;
+    const next = await toggleQuestionBookmarkAtomic(question);
+    notifyDbChanged("bookmark");
+    await refreshSnapshot();
+    showToast(next ? "문제를 북마크했습니다." : "북마크를 해제했습니다.");
+    render();
+  };
 
   els.btnTopReport.classList.remove("hidden");
   els.btnTopReport.onclick = () => {
@@ -2373,7 +4025,6 @@ async function renderQuizView() {
     openModal("report-modal");
   };
 
-  // Resolve primary linked concept for bidirectional link (dock 📖 개념 + banner)
   const conceptCatalog = buildVerifiedConceptCatalog(state.snapshot);
   const rawCids = [
     ...(Array.isArray(question.concept_ids) ? question.concept_ids : []),
@@ -2382,29 +4033,11 @@ async function renderQuizView() {
   const primaryConceptId = rawCids.find((cid) => conceptCatalog.conceptMap.has(cid)) || null;
   const primaryConcept = primaryConceptId ? conceptCatalog.conceptMap.get(primaryConceptId) : null;
 
-  // STRICT ZERO-SPOILER RULE: never treat question as graded while Mock Exam is unsubmitted
+  // STRICT ZERO-SPOILER RULE: never read answer or reveal grading while Mock Exam is unsubmitted
   const submitted = isPendingMock ? null : session.results?.[idx] || null;
-  const isPinnedQ = Boolean(progress && (progress.pinned_summary || progress.favorite));
-
-  // Optional Mock Exam Result Summary Banner (shown after bulk grading)
-  let mockSummaryHtml = "";
-  if (isMock && session.mock_submitted && session.mock_summary) {
-    const ms = session.mock_summary;
-    mockSummaryHtml = `
-      <div class="mock-result-banner">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <strong style="color:var(--primary);font-size:0.95rem;">모의고사 채점 결과</strong>
-          <span class="muted" style="font-size:0.8rem;">소요 ${formatMmSs(ms.elapsedSec)}</span>
-        </div>
-        <div style="font-size:1.25rem;font-weight:800;margin:4px 0;">
-          ${ms.correctCount} / ${ms.total} 정답 (${ms.accuracy}%)
-        </div>
-        <div class="muted" style="font-size:0.8rem;">
-          오답 ${ms.wrongCount}문항은 암기요약 오답노트에 자동 저장되었습니다. 아래에서 문항별 해설을 확인하세요.
-        </div>
-      </div>
-    `;
-  }
+  const mockSummaryHtml = isMock && session.mock_submitted && session.mock_summary
+    ? renderMockResultReportHtml(session.mock_summary)
+    : "";
 
   let passageHtml = "";
   if (question.passage_id) {
@@ -2428,7 +4061,7 @@ async function renderQuizView() {
 
   let interactionHtml = "";
   if (question.question_type === "mcq") {
-    const correctId = submitted ? question.answer?.correct_choice_id : null; // NEVER read before grading!
+    const correctId = submitted ? question.answer?.correct_choice_id : null;
     const circled = { A: "①", B: "②", C: "③", D: "④", E: "⑤" };
     const selectedNow = isPendingMock ? session.mock_answers?.[idx] || null : state.quiz.selectedChoice;
 
@@ -2451,8 +4084,8 @@ async function renderQuizView() {
             return `
               <div class="choice-row">
                 <button class="${cls}" type="button" data-choice-id="${escapeHtml(c.id)}" ${
-              submitted || busy ? "disabled" : ""
-            }>
+                  submitted || busy ? "disabled" : ""
+                }>
                   <span class="choice-badge">${
                     isCorrectRow ? svgIcon("check-circle", "ico-sm") : escapeHtml(circled[c.id] || c.id)
                   }</span>
@@ -2476,7 +4109,7 @@ async function renderQuizView() {
           ? `
             <button id="btn-confirm-mcq" class="btn btn-primary btn-block" type="button" style="margin-top:12px;" ${
               !selectedNow || busy ? "disabled" : ""
-            }>정답 확인</button>
+            }>채점하기</button>
           `
           : ""
       }
@@ -2487,14 +4120,13 @@ async function renderQuizView() {
               <span class="muted" style="font-size:0.78rem;">선택 완료 ${
                 Object.values(session.mock_answers || {}).filter(Boolean).length
               } / ${total}문항</span>
-              <button id="btn-mock-submit-inline" class="btn btn-secondary btn-sm" type="button">일괄 제출 · 채점</button>
+              <button id="btn-mock-submit-inline" class="btn btn-secondary btn-sm" type="button">일괄 채점하기</button>
             </div>
           `
           : ""
       }
     `;
   } else {
-    // Non-MCQ (short / essay / calculation / composite)
     if (!state.quiz.revealed && !submitted) {
       interactionHtml = `
         <label class="field-label" for="self-note">내 풀이 메모</label>
@@ -2516,7 +4148,7 @@ async function renderQuizView() {
   }
 
   const explanationHtml = submitted
-    ? renderLadderExplanationHtml(question, submitted, primaryConcept)
+    ? renderLadderExplanationHtml(question, submitted, primaryConcept, isBookmarked, isPinnedQ)
     : "";
 
   const currentMastery = progress?.mastery || null;
@@ -2530,16 +4162,37 @@ async function renderQuizView() {
     `
     : "";
 
-  const unitTitle = state.snapshot.unitMap.get(question.unit_id)?.title || question.unit_id;
+  const canonPart = getCanonicalPartMeta(
+    question.exam_id,
+    question.unit_id,
+    state.snapshot.unitMap.get(question.unit_id)?.title || question.unit_id
+  );
+  const qPoint = isMock && session.point_map?.[question.id] ? `${session.point_map[question.id]}점` : null;
+
+  const saveErrorHtml = state.quiz.saveError
+    ? `
+      <div class="banner warn" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+        <div style="min-width:0;flex:1 1 180px;font-size:0.83rem;">
+          <strong>미저장 상태:</strong> ${escapeHtml(state.quiz.saveError)}
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button id="btn-retry-quiz-save" class="btn btn-primary btn-xs" type="button" ${busy ? "disabled" : ""}>다시 저장하기</button>
+          <button id="btn-discard-unsaved-quiz" class="btn btn-secondary btn-xs" type="button" ${busy ? "disabled" : ""}>미저장 버리기</button>
+        </div>
+      </div>
+    `
+    : "";
 
   els.main.innerHTML = `
+    ${renderSnapshotSyncErrorBannerHtml()}
+    ${saveErrorHtml}
     ${mockSummaryHtml}
     ${passageHtml}
     <article class="card">
       <div class="quiz-tag-row" style="justify-content:space-between;align-items:center;">
-        <span class="quiz-tag">${escapeHtml(unitTitle)}</span>
-        <span class="muted" style="font-size:0.75rem;font-weight:700;">${escapeHtml(
-          isMock ? "모의고사" : QUESTION_TYPE_LABELS[question.question_type] || "퀴즈"
+        <span class="quiz-tag">${escapeHtml(canonPart.title)}</span>
+        <span class="muted" style="font-size:0.76rem;font-weight:800;">${escapeHtml(
+          qPoint ? `모의고사 · ${qPoint}` : isMock ? "실전 모의고사" : QUESTION_TYPE_LABELS[question.question_type] || "퀴즈"
         )}</span>
       </div>
       <div class="question-stem">${escapeHtml(question.stem)}</div>
@@ -2552,7 +4205,7 @@ async function renderQuizView() {
     ${masteryStripHtml}
   `;
 
-  // Fixed Bottom Control Dock: ← 이전 | 📖 개념 | 📌 요약 | 다음 →
+  // Fixed Bottom Control Dock: ← 이전 문제 | 개념 | 요약 | 다음 문제 →
   const isLast = idx + 1 >= total;
   const nextLabel = isLast ? (isPendingMock ? "제출하기" : "완료") : "다음 →";
 
@@ -2575,18 +4228,37 @@ async function renderQuizView() {
     </div>
   `;
 
-  // Bind choices
+  bindSnapshotSyncRetryButton();
+
+  document.getElementById("btn-retry-quiz-save")?.addEventListener("click", () => {
+    handleRetryQuizSave().catch(() => {});
+  });
+  document.getElementById("btn-discard-unsaved-quiz")?.addEventListener("click", () => {
+    handleDiscardUnsavedQuiz().catch(() => {});
+  });
+
+  document.getElementById("btn-mock-goto-wrong")?.addEventListener("click", () => {
+    state.quizSubView = "wrong_note";
+    setTab("study");
+  });
+
   for (const btn of els.main.querySelectorAll("[data-choice-id]")) {
     btn.addEventListener("click", async () => {
       if (state.quiz.busy || submitted) return;
+      if (state.quiz.saveError || state.quizSync.hasSaveError()) {
+        showToast("미저장 상태입니다. 상단 '다시 저장하기'를 눌러 복구해 주세요.");
+        return;
+      }
       const cid = btn.dataset.choiceId;
       state.quiz.selectedChoice = cid;
       if (isPendingMock) {
         session.mock_answers = { ...(session.mock_answers || {}), [idx]: cid };
       } else {
-        session.draft_choice = cid;
+        session.draft_choice = null;
+        session.draft_choices = { ...(session.draft_choices || {}), [idx]: cid };
       }
-      await persistActiveQuizSession();
+      const saveRes = await persistActiveQuizSession();
+      if (saveRes?.ok === false) return;
       render();
     });
   }
@@ -2614,10 +4286,17 @@ async function renderQuizView() {
 
   for (const gbtn of els.main.querySelectorAll("[data-self-grade]")) {
     gbtn.addEventListener("click", () => {
+      if (state.quiz.busy || submitted) return;
+      if (state.quiz.saveError || state.quizSync.hasSaveError()) {
+        showToast("미저장 상태입니다. 상단 '다시 저장하기'를 눌러 복구해 주세요.");
+        return;
+      }
       const res = gbtn.dataset.selfGrade;
       if (isPendingMock) {
         session.mock_answers = { ...(session.mock_answers || {}), [idx]: res };
-        persistActiveQuizSession().then(() => moveQuizIndex(1));
+        persistActiveQuizSession().then((saveRes) => {
+          if (saveRes?.ok !== false) moveQuizIndex(1);
+        });
       } else {
         const mode = question.question_type === "composite" ? "composite" : "self_check";
         handleSubmitInstantAnswer(res, mode, null);
@@ -2636,7 +4315,6 @@ async function renderQuizView() {
     });
   }
 
-  // Bidirectional Concept Link (from both Dock 📖 개념 & Banner 관련 개념 보기)
   const jumpToLinkedConcept = (cid) => {
     if (!cid) return;
     openConceptDetailById(cid, { fromTab: "quiz", scrollY: window.scrollY });
@@ -2648,55 +4326,146 @@ async function renderQuizView() {
     cbtn.addEventListener("click", () => jumpToLinkedConcept(cbtn.dataset.openLinkedConcept));
   }
 
-  document.getElementById("dock-pin")?.addEventListener("click", async () => {
+  const togglePinCurrent = async () => {
     const nextPinned = await toggleQuestionSummaryPinAtomic(question);
     notifyDbChanged("pin_question");
     await refreshSnapshot();
-    showToast(nextPinned ? "문제를 암기요약에 담았습니다." : "암기요약에서 제거했습니다.");
+    showToast(nextPinned ? "암기 요약본에 담았습니다." : "암기 요약본에서 제거했습니다.");
+    render();
+  };
+  document.getElementById("dock-pin")?.addEventListener("click", togglePinCurrent);
+  els.main.querySelector("[data-exp-pin]")?.addEventListener("click", togglePinCurrent);
+  els.main.querySelector("[data-exp-bookmark]")?.addEventListener("click", async () => {
+    const next = await toggleQuestionBookmarkAtomic(question);
+    notifyDbChanged("bookmark");
+    await refreshSnapshot();
+    showToast(next ? "문제를 북마크했습니다." : "북마크를 해제했습니다.");
     render();
   });
 
   document.getElementById("dock-prev")?.addEventListener("click", () => moveQuizIndex(-1));
   document.getElementById("dock-next")?.addEventListener("click", () => moveQuizIndex(1));
 
-  // Image zoom binding inside quiz
-  for (const img of els.main.querySelectorAll("[data-zoom-src]")) {
-    img.addEventListener("click", () => {
-      openImageZoomViewer({
-        src: img.dataset.zoomSrc,
-        caption: img.dataset.zoomCap,
-        alt: img.dataset.zoomAlt,
-      });
-    });
-  }
+  await bindZoomTriggers(els.main);
 }
 
 // ---------------------------------------------------------------------------
-// 4. MEMORIZATION SUMMARY TAB & A4 PDF EXPORT (암기요약)
+// 4. MEMORIZATION SUMMARY TAB & RICH OFFLINE A4 PDF EXPORT (STRICTLY MANUAL!) (REQ §16, §17)
 // ---------------------------------------------------------------------------
 
-function handleSummaryPdfExport() {
+async function handleSummaryPdfExport() {
+  // Always clear any previous print DOM & Blob URLs immediately before checking eligibility (Codex §174 #2)
+  clearSummaryPrintSheet("export_start");
+
   const activeCert = getActiveCert();
   if (!activeCert) {
     showToast("불러온 자격증 팩이 없습니다.");
     return;
   }
-  const data = getCertPinnedAndWrongData(activeCert.cert_id);
-  if (data.totalSummaryCount === 0) {
-    showToast("PDF로 출력할 담은 요약이나 오답노트 항목이 아직 없습니다.");
+  const data = getCertStudyData(activeCert.cert_id);
+  const maskedIds = getMaskedActiveMockQuestionIds(state.snapshot);
+  const visibleQuestions = data.pinnedQuestions.filter((q) => !maskedIds.has(q.id));
+  const maskedCount = data.pinnedQuestions.length - visibleQuestions.length;
+
+  if (data.pinnedConcepts.length + visibleQuestions.length === 0) {
+    clearSummaryPrintSheet("export_blocked");
+    showToast(
+      maskedCount > 0
+        ? "진행 중인 실전 모의고사 문항은 제출 전까지 PDF 출력이 제한됩니다."
+        : "암기 요약본에 직접 담은 자료가 아직 없습니다."
+    );
     return;
   }
 
-  els.printSheet.innerHTML = buildSummaryPrintHtml({
+  const printGen = summaryPrint.beginPrepare();
+  const initialSessionSig = getActiveSessionPrintSignature(state.snapshot, activeCert.cert_id);
+  const isStillAllowed = () => {
+    const curCert = getActiveCert();
+    if (!curCert || curCert.cert_id !== activeCert.cert_id) return false;
+    if (getActiveSessionPrintSignature(state.snapshot, curCert.cert_id) !== initialSessionSig) {
+      return false;
+    }
+    const freshMasked = getMaskedActiveMockQuestionIds(state.snapshot);
+    for (const q of visibleQuestions) {
+      if (freshMasked.has(q.id)) return false;
+    }
+    return true;
+  };
+
+  // Render BOTH raster photos and SVGs strictly via isolated <img> Blob URLs (zero raw SVG DOM injection; Codex §150 #4)
+  const enrichedConcepts = [];
+  for (const c of data.pinnedConcepts) {
+    if (!summaryPrint.isCurrent(printGen) || !isStillAllowed()) {
+      clearSummaryPrintSheet("session_changed_during_media");
+      showToast("진행 중인 퀴즈 상태가 변경되어 PDF 출력을 중단했습니다. 다시 시도해 주세요.");
+      return;
+    }
+    const mediaFigs = [];
+    for (const m of c.media || []) {
+      const key = makeMediaKey(c._pack_id, c._pack_version, m.path);
+      const blob = await getMediaBlob(key);
+      if (!summaryPrint.isCurrent(printGen) || !isStillAllowed()) {
+        clearSummaryPrintSheet("session_changed_during_media");
+        showToast("진행 중인 퀴즈 상태가 변경되어 PDF 출력을 중단했습니다. 다시 시도해 주세요.");
+        return;
+      }
+      if (!blob) continue;
+      const isSvg = m.path.toLowerCase().endsWith(".svg") || blob.type.includes("svg");
+      const url = URL.createObjectURL(blob);
+      state.printObjectUrls.push(url);
+      mediaFigs.push(
+        `<figure class="ps-media-fig${isSvg ? " svg-fig" : ""}"><img src="${url}" alt="${escapeHtml(
+          m.alt || m.caption || ""
+        )}" />${
+          m.caption ? `<figcaption class="ps-media-cap">${escapeHtml(m.caption)}</figcaption>` : ""
+        }</figure>`
+      );
+    }
+    enrichedConcepts.push({
+      ...c,
+      printBodyHtml: c.detail ? renderConceptDetailHtml(c.detail) : "",
+      printMediaHtml: mediaFigs.join(""),
+    });
+  }
+
+  const printHtml = buildSummaryPrintHtml({
     certName: activeCert.name,
     createdAt: getKstIsoNow(),
-    pinnedConcepts: data.pinnedConcepts,
+    pinnedConcepts: enrichedConcepts,
     pinnedQuestions: data.pinnedQuestions,
-    wrongQuestions: data.wrongQuestions,
+    maskedQuestionIds: maskedIds,
   });
 
-  showToast("인쇄 창에서 'PDF로 저장'을 선택하세요.");
-  setTimeout(() => window.print(), 120);
+  await summaryPrint.activateAndSchedulePrint({
+    gen: printGen,
+    html: printHtml,
+    isStillAllowed,
+    waitForMedia: async (sheetEl) => {
+      const imgs = Array.from(sheetEl.querySelectorAll("img"));
+      await Promise.all(
+        imgs.map((img) =>
+          img.complete
+            ? Promise.resolve()
+            : new Promise((res) => {
+                img.onload = res;
+                img.onerror = res;
+              })
+        )
+      );
+    },
+    onReadyBeforeInvoke: () => {
+      showToast(
+        maskedCount > 0
+          ? `진행 중 모의고사 문항 ${maskedCount}건은 스포일러 방지를 위해 제외하고 인쇄합니다.`
+          : "인쇄 화면에서 'PDF로 저장'을 선택하세요."
+      );
+    },
+    onAborted: () => {
+      showToast("진행 중인 퀴즈 상태가 변경되어 PDF 출력을 중단했습니다. 다시 시도해 주세요.");
+    },
+    invokePrint: () => window.print(),
+    delayMs: 140,
+  });
 }
 
 function renderSummaryView() {
@@ -2708,29 +4477,26 @@ function renderSummaryView() {
   }
 
   const certId = activeCert.cert_id;
-  const data = getCertPinnedAndWrongData(certId);
-  const filter = state.summaryFilter || "all";
+  const data = getCertStudyData(certId);
+  const maskedIds = getMaskedActiveMockQuestionIds(state.snapshot);
+  const filter = state.summaryFilter === "wrong" ? "all" : state.summaryFilter || "all";
 
   const showConcepts = filter === "all" || filter === "concepts";
   const showQuestions = filter === "all" || filter === "questions";
-  const showWrong = filter === "all" || filter === "wrong";
 
   const conceptsHtml =
     showConcepts && data.pinnedConcepts.length > 0
       ? `
-        <div class="section-heading">담은 개념 요약 (${data.pinnedConcepts.length})</div>
+        <div class="section-heading">직접 담은 개념 (${data.pinnedConcepts.length})</div>
         ${data.pinnedConcepts
           .map(
             (c) => `
               <article class="summary-item-card">
                 <div class="summary-item-head">
-                  <div>
-                    <span class="summary-tag concept">개념 요약</span>
-                    <div style="font-weight:800;font-size:0.95rem;margin-top:4px;">${escapeHtml(c.title)}</div>
+                  <div style="min-width:0;">
+                    <span class="summary-tag concept">${escapeHtml(c.partLabel || "개념")}</span>
+                    <div style="font-weight:800;font-size:0.94rem;margin-top:4px;">${escapeHtml(c.title)}</div>
                   </div>
-                  <button class="btn btn-secondary btn-xs" type="button" data-sum-open-cid="${escapeHtml(
-                    c.conceptId
-                  )}">보기</button>
                 </div>
                 ${c.shortSummary ? `<p style="margin:4px 0 6px;font-size:0.86rem;">${escapeHtml(c.shortSummary)}</p>` : ""}
                 ${
@@ -2738,6 +4504,14 @@ function renderSummaryView() {
                     ? `<div class="memory-sage-box" style="padding:8px 10px;font-size:0.83rem;">${escapeHtml(c.memoryTip)}</div>`
                     : ""
                 }
+                <div class="card-action-bar">
+                  <button class="btn btn-secondary btn-xs" type="button" data-sum-open-cid="${escapeHtml(
+                    c.conceptId
+                  )}">개념 보기</button>
+                  <button class="btn btn-secondary btn-xs" type="button" data-sum-del-cid="${escapeHtml(
+                    c.conceptId
+                  )}">요약에서 제거</button>
+                </div>
               </article>
             `
           )
@@ -2745,104 +4519,104 @@ function renderSummaryView() {
       `
       : "";
 
-  const renderQCards = (list, heading, tagText, tagCls) => {
-    if (list.length === 0) return "";
-    return `
-      <div class="section-heading">${heading} (${list.length})</div>
-      ${list
-        .map((q) => {
-          const ans =
-            q.question_type === "mcq"
-              ? q.answer?.correct_choice_id || "-"
-              : q.answer?.model_answer || "-";
-          return `
-            <article class="summary-item-card">
-              <div class="summary-item-head">
-                <div>
-                  <span class="summary-tag ${tagCls}">${tagText} · 정답 ${escapeHtml(ans)}</span>
-                  <div style="font-weight:700;font-size:0.9rem;margin-top:4px;">${escapeHtml(q.stem)}</div>
+  const questionsHtml =
+    showQuestions && data.pinnedQuestions.length > 0
+      ? `
+        <div class="section-heading">직접 담은 문제 (${data.pinnedQuestions.length})</div>
+        ${data.pinnedQuestions
+          .map((q) => {
+            const isMasked = maskedIds.has(q.id);
+            const ans =
+              q.question_type === "mcq"
+                ? q.answer?.correct_choice_id || "-"
+                : q.answer?.model_answer || "-";
+            return `
+              <article class="summary-item-card">
+                <div class="summary-item-head">
+                  <div style="min-width:0;">
+                    <span class="summary-tag question">${
+                      isMasked ? "진행 중 모의고사 문항 · 제출 후 공개" : `직접 담은 문제 · 정답 ${escapeHtml(ans)}`
+                    }</span>
+                    <div style="font-weight:700;font-size:0.9rem;margin-top:4px;">${escapeHtml(q.stem)}</div>
+                  </div>
                 </div>
-                <button class="btn btn-secondary btn-xs" type="button" data-sum-solve-qid="${escapeHtml(
-                  q.id
-                )}">풀기</button>
-              </div>
-              ${
-                q.explanation?.core
-                  ? `<p class="muted" style="margin:4px 0 6px;font-size:0.84rem;color:var(--text);">${escapeHtml(
-                      q.explanation.core
-                    )}</p>`
-                  : ""
-              }
-              ${
-                q.explanation?.memory_tip
-                  ? `<div class="memory-sage-box" style="padding:8px 10px;font-size:0.82rem;">${escapeHtml(
-                      q.explanation.memory_tip
-                    )}</div>`
-                  : ""
-              }
-            </article>
-          `;
-        })
-        .join("")}
-    `;
-  };
+                ${
+                  isMasked
+                    ? `<div class="banner warn" style="margin:6px 0;font-size:0.82rem;">진행 중인 실전 모의고사 출제 문항입니다. 모의고사 제출 후 정답과 해설이 공개됩니다.</div>`
+                    : `
+                      ${
+                        q.explanation?.core
+                          ? `<p style="margin:4px 0 6px;font-size:0.84rem;">${escapeHtml(q.explanation.core)}</p>`
+                          : ""
+                      }
+                      ${
+                        q.explanation?.memory_tip
+                          ? `<div class="memory-sage-box" style="padding:8px 10px;font-size:0.82rem;">${escapeHtml(
+                              q.explanation.memory_tip
+                            )}</div>`
+                          : ""
+                      }
+                    `
+                }
+                <div class="card-action-bar">
+                  ${
+                    !isMasked
+                      ? `<button class="btn btn-secondary btn-xs" type="button" data-sum-solve-qid="${escapeHtml(
+                          q.id
+                        )}">다시 풀기</button>`
+                      : ""
+                  }
+                  <button class="btn btn-secondary btn-xs" type="button" data-sum-del-qid="${escapeHtml(
+                    q.id
+                  )}">요약에서 제거</button>
+                </div>
+              </article>
+            `;
+          })
+          .join("")}
+      `
+      : "";
 
   els.main.innerHTML = `
     <section class="card">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
-        <div>
-          <h2 class="card-title" style="margin:0;">${escapeHtml(activeCert.short_name)} 암기요약</h2>
-          <div class="muted" style="font-size:0.8rem;">
-            개념 ${data.pinnedConcepts.length} · 담은 문제 ${data.pinnedQuestions.length} · 오답노트 ${data.wrongQuestions.length}
-          </div>
+      <div style="margin-bottom:10px;">
+        <h2 class="card-title" style="margin:0;">${escapeHtml(activeCert.short_name)} 암기 요약본</h2>
+        <div class="muted" style="font-size:0.8rem;margin-top:2px;">
+          직접 담은 개념 ${data.pinnedConcepts.length}건 · 직접 담은 문제 ${data.pinnedQuestions.length}문항
         </div>
       </div>
-      <div class="btn-row">
-        <button id="btn-summary-pdf" class="btn btn-primary" type="button" ${
-          data.totalSummaryCount === 0 ? "disabled" : ""
-        }>
-          ${svgIcon("printer", "ico-sm")}
-          <span>PDF 추출 / 인쇄</span>
-        </button>
-        <button id="btn-summary-retry-wrong" class="btn btn-secondary" type="button" ${
-          data.wrongQuestions.length === 0 ? "disabled" : ""
-        }>오답 풀기 (${data.wrongQuestions.length})</button>
-      </div>
+      <p class="helper-text" style="margin-bottom:10px;">
+        오답노트·북마크와 완전히 분리되어 있으며, 사용자가 직접 <strong>암기 요약 담기</strong>를 선택한 자료만 저장·PDF 출력됩니다.
+      </p>
+      <button id="btn-summary-pdf" class="btn btn-primary btn-block" type="button" ${
+        data.manualSummaryCount === 0 ? "disabled" : ""
+      }>
+        ${svgIcon("printer", "ico-sm")}
+        <span>암기 요약본 PDF 추출 / 인쇄</span>
+      </button>
     </section>
 
     <div class="chip-row">
-      <button class="chip ${filter === "all" ? "active" : ""}" type="button" data-sum-filter="all">전체 (${data.totalSummaryCount})</button>
+      <button class="chip ${filter === "all" ? "active" : ""}" type="button" data-sum-filter="all">전체 (${data.manualSummaryCount})</button>
       <button class="chip ${filter === "concepts" ? "active" : ""}" type="button" data-sum-filter="concepts">담은 개념 (${data.pinnedConcepts.length})</button>
       <button class="chip ${filter === "questions" ? "active" : ""}" type="button" data-sum-filter="questions">담은 문제 (${data.pinnedQuestions.length})</button>
-      <button class="chip ${filter === "wrong" ? "active" : ""}" type="button" data-sum-filter="wrong">오답 노트 (${data.wrongQuestions.length})</button>
     </div>
 
     ${
-      data.totalSummaryCount === 0
+      data.manualSummaryCount === 0
         ? `
           <div class="card">
-            <h3 class="card-title">아직 담은 암기 요약이 없습니다</h3>
+            <h3 class="card-title">직접 담은 암기 자료가 없습니다</h3>
             <p class="helper-text" style="margin-bottom:0;">
-              개념 상세 상단의 <strong>암기요약 담기</strong> 또는 퀴즈 하단의 <strong>요약</strong> 버튼을 누르거나, 틀린 문제가 생기면 이곳에 자동으로 모입니다.
+              개념서·문제 해설·오답노트·북마크에서 <strong>암기 요약 담기</strong>를 누르면 시험 직전용 개인 요약본으로 모입니다.
             </p>
           </div>
         `
-        : `
-          ${conceptsHtml}
-          ${showQuestions ? renderQCards(data.pinnedQuestions, "담은 핵심 문제", "요약 담기", "question") : ""}
-          ${showWrong ? renderQCards(data.wrongQuestions, "자동 수집 오답 노트", "오답 노트", "wrong") : ""}
-        `
+        : `${conceptsHtml}${questionsHtml}`
     }
   `;
 
   document.getElementById("btn-summary-pdf")?.addEventListener("click", handleSummaryPdfExport);
-  document.getElementById("btn-summary-retry-wrong")?.addEventListener("click", () => {
-    startSession(
-      data.wrongQuestions.map((q) => q.id),
-      `${activeCert.short_name} 오답 노트 복습`,
-      { examId: certId, quizMode: "instant" }
-    );
-  });
 
   for (const btn of els.main.querySelectorAll("[data-sum-filter]")) {
     btn.addEventListener("click", () => {
@@ -2850,21 +4624,48 @@ function renderSummaryView() {
       render();
     });
   }
+
   for (const btn of els.main.querySelectorAll("[data-sum-open-cid]")) {
-    btn.addEventListener("click", () => openConceptDetailById(btn.dataset.sumOpenCid, null));
+    btn.addEventListener("click", () => openConceptDetailById(btn.dataset.sumOpenCid, { fromTab: "summary", scrollY: window.scrollY }));
   }
+
+  for (const btn of els.main.querySelectorAll("[data-sum-del-cid]")) {
+    btn.addEventListener("click", async () => {
+      const cid = btn.dataset.sumDelCid;
+      const prev = state.conceptState.notes[cid] || {};
+      state.conceptState.notes[cid] = { ...prev, pinned: false, favorite: false, updatedAt: getKstIsoNow() };
+      await persistConceptState();
+      notifyDbChanged("concept_note");
+      showToast("개념을 암기 요약본에서 제거했습니다.");
+      render();
+    });
+  }
+
   for (const btn of els.main.querySelectorAll("[data-sum-solve-qid]")) {
     btn.addEventListener("click", () => {
-      startSession([btn.dataset.sumSolveQid], `${activeCert.short_name} 요약 문제 복습`, {
+      startSession([btn.dataset.sumSolveQid], "요약 문제 복습", {
         examId: certId,
         quizMode: "instant",
+        shortLabel: "요약 복습",
       });
+    });
+  }
+
+  for (const btn of els.main.querySelectorAll("[data-sum-del-qid]")) {
+    btn.addEventListener("click", async () => {
+      const q = data.pinnedQuestions.find((x) => x.id === btn.dataset.sumDelQid);
+      if (!q) return;
+      await toggleQuestionSummaryPinAtomic(q);
+      notifyDbChanged("pin_question");
+      await refreshSnapshot();
+      showToast("문제를 암기 요약본에서 제거했습니다. (오답노트·북마크 유지)");
+      render();
     });
   }
 }
 
 // ---------------------------------------------------------------------------
-// 5. PACK MANAGER & SETTINGS VIEW (Top-Right 📦 Icon)
+// 5. SETTINGS TAB (콘텐츠 관리 · 학습 데이터 백업/복원 · 화면 설정 · 앱 정보) (REQ §20, §21)
 // ---------------------------------------------------------------------------
 
 async function handlePcTombstonesFileSelect(file) {
@@ -2886,20 +4687,42 @@ async function handleBackupExport() {
   try {
     await refreshSnapshot();
     const backupObj = await buildBackupJson(state.snapshot);
-    const blob = new Blob([JSON.stringify(backupObj, null, 2) + "\n"], {
-      type: "application/json;charset=utf-8",
-    });
+    const jsonText = JSON.stringify(backupObj, null, 2) + "\n";
     const nowTag = getKstIsoNow().replace(/[-:]/g, "").slice(0, 13).replace("T", "-");
     const filename = `studynote-backup-${nowTag}.json`;
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+
+    // Try Web Share API with file on Android mobile first for convenient save/share; fallback to download
+    let shared = false;
+    if (typeof navigator !== "undefined" && navigator.canShare && typeof File !== "undefined") {
+      try {
+        const fileObj = new File([blob], filename, { type: "application/json" });
+        if (navigator.canShare({ files: [fileObj] })) {
+          await navigator.share({
+            title: "합격노트 학습 기록 백업",
+            files: [fileObj],
+          });
+          shared = true;
+        }
+      } catch (shareErr) {
+        if (shareErr?.name === "AbortError") {
+          return;
+        }
+      }
+    }
+
+    if (!shared) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    }
+
     await setSetting("backup_meta", { last_backup_at: backupObj.created_at, answers_since_backup: 0 });
-    showToast(`백업 저장 완료: ${filename}`);
+    showToast(`백업 생성 완료: ${filename}`);
   } catch (err) {
     showToast(`백업 내보내기 실패: ${err.message}`);
   }
@@ -2912,20 +4735,50 @@ async function handleBackupFileSelect(file) {
     const text = await file.text();
     const check = await validateBackupPayload(text, state.snapshot);
     if (!check.valid) {
-      showToast(`복구 거부: ${check.error}`);
+      showToast(`복원 거부: ${check.error}`);
       return;
     }
     state.pendingRestorePayload = check.payload;
     const d = check.diff;
+
+    const compatNotes = [];
+    if (d.missing_packs?.length > 0) {
+      compatNotes.push(
+        `미설치 통합팩 ${d.missing_packs.length}개 (${d.missing_packs.map((p) => p.pack_id).join(", ")}) — 복원 후 해당 팩을 설치하면 이력이 자동 연결됩니다.`
+      );
+    }
+    if (d.version_mismatches?.length > 0) {
+      compatNotes.push(
+        `버전 차이 감지: ${d.version_mismatches
+          .map((m) => `${m.pack_id}(백업 v${m.backup_version} ↔ 설치 v${m.installed_version})`)
+          .join(", ")} — 문제 ID·개념 ID 기준으로 호환 복원됩니다.`
+      );
+    }
+    if (d.active_session_detached_reason) {
+      compatNotes.push(`${d.active_session_detached_reason} (학습 기록은 정상 복원되며 진행 중 세션만 분리됩니다.)`);
+    }
+
     els.restoreModalBody.innerHTML = `
-      <div class="banner success">무결성 체크섬 · 키/타입 · 건수 검사 통과</div>
+      <div class="banner success">무결성 체크섬(SHA-256) · 구조 · 건수 검증 통과</div>
+      ${
+        compatNotes.length > 0
+          ? `<div class="banner warn" style="font-size:0.82rem;">${compatNotes.map((n) => `<div>• ${escapeHtml(n)}</div>`).join("")}</div>`
+          : ""
+      }
+      <p class="helper-text">
+        복원을 실행하면 현재 기기의 학습 기록이 아래 백업 파일 내용으로 교체됩니다. (오류 발생 시 기존 데이터 자동 보존)
+      </p>
       <div class="responsive-table-wrap">
         <table class="data-table">
           <thead><tr><th>항목</th><th>현재 기기</th><th>백업 파일</th></tr></thead>
           <tbody>
-            <tr><td>백업 시각</td><td>-</td><td>${escapeHtml(d.created_at)}</td></tr>
+            <tr><td>백업 일시</td><td>-</td><td>${escapeHtml(d.created_at.slice(0, 19).replace("T", " "))}</td></tr>
+            <tr><td>선택 과목</td><td>-</td><td>${escapeHtml(EXAM_SHORT_LABELS[d.selected_exam] || d.selected_exam || "전체")}</td></tr>
             <tr><td>풀이 기록</td><td>${d.current_logs}건</td><td>${d.backup_logs}건</td></tr>
-            <tr><td>미해결 오답</td><td>${d.current_unresolved}건</td><td>${d.backup_unresolved}건</td></tr>
+            <tr><td>오답노트</td><td>${d.current_wrong_notes}건</td><td>${d.backup_wrong_notes}건</td></tr>
+            <tr><td>문제 북마크</td><td>${d.current_bookmarks}건</td><td>${d.backup_bookmarks}건</td></tr>
+            <tr><td>암기 요약본</td><td>${d.current_summary}건</td><td>${d.backup_summary}건</td></tr>
+            <tr><td>진행 중 퀴즈</td><td>-</td><td>${d.has_active_session ? "포함됨" : "없음"}</td></tr>
           </tbody>
         </table>
       </div>
@@ -2936,44 +4789,27 @@ async function handleBackupFileSelect(file) {
   }
 }
 
-async function handleMasteryNotesExport() {
-  try {
-    await refreshSnapshot();
-    const payload = buildMasteryExportJson(state.snapshot, null);
-    if (payload.counts.total === 0) {
-      showToast("내보낼 '모름' 또는 '애매함' 항목이 없습니다.");
-      return;
-    }
-    const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], {
-      type: "application/json;charset=utf-8",
-    });
-    const nowTag = getKstIsoNow().replace(/[-:]/g, "").slice(0, 13).replace("T", "-");
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `studynote-mastery-notes-${nowTag}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
-    showToast(`맞춤 암기노트 JSON 저장 완료 (${payload.counts.total}건)`);
-  } catch (err) {
-    showToast(`내보내기 실패: ${err.message}`);
-  }
-}
-
 function renderSettingsView() {
-  const mastery = computeMasterySummary(state.snapshot, null);
+  const activeCert = getActiveCert();
+  const activePackIds = activeCert ? getActivePackIdsForExam(state.snapshot, activeCert.cert_id) : new Set();
+  const data = activeCert ? getCertStudyData(activeCert.cert_id) : null;
+  const stats = activeCert ? computeStudyStats(state.snapshot, activeCert.cert_id) : null;
   const reportedList = getActiveReports(state.snapshot.progressList);
 
+  const activePackVersion =
+    (state.snapshot.packs || []).find((p) => activePackIds.has(p.pack_id))?.pack_version || "-";
+
   els.main.innerHTML = `
-    <div class="settings-group-title">로컬 ZIP 자격증 팩 불러오기</div>
+    ${renderSnapshotSyncErrorBannerHtml()}
+    <!-- [콘텐츠 관리] -->
+    <div class="settings-group-title">콘텐츠 관리 (통합팩)</div>
     <div class="settings-list-card">
       <button id="btn-settings-import-any" class="settings-row" type="button">
         <span class="settings-row-left">
           ${svgIcon("upload")}
           <span>
-            <div class="settings-row-title">자격증 ZIP 팩 불러오기 (자동 인식)</div>
-            <div class="settings-row-sub">표준 자격증 .zip 및 .studynote.zip (100% 기기 로컬 처리)</div>
+            <div class="settings-row-title">통합팩 가져오기 / 업데이트 (.zip)</div>
+            <div class="settings-row-sub">학습 콘텐츠 전용 ZIP 파일 (기기 로컬에만 저장)</div>
           </span>
         </span>
         <span class="cert-chevron">${CHEVRON_RIGHT_SVG}</span>
@@ -2991,57 +4827,77 @@ function renderSettingsView() {
     </div>
     <input id="input-tombstones-json" type="file" accept=".json,application/json" class="hidden" />
 
-    <div class="settings-group-title">설치된 자격증 팩 (${state.snapshot.packs.length}개)</div>
-    <div class="card" style="padding:12px 14px;">
+    <div class="card" style="padding:12px 14px;margin-top:10px;">
+      <div style="font-size:0.82rem;font-weight:800;color:var(--text-muted);margin-bottom:6px;">
+        설치된 콘텐츠 팩 (${state.snapshot.packs.length}개)
+      </div>
       ${
         state.snapshot.packs.length === 0
           ? `<p class="muted" style="margin:4px 0;">설치된 팩이 없습니다. 위 버튼으로 로컬 ZIP 파일을 추가해 주세요.</p>`
           : state.snapshot.packs
-              .map(
-                (p) => `
+              .map((p) => {
+                const isActive = activePackIds.has(p.pack_id);
+                return `
                   <div class="list-item">
                     <div style="min-width:0;flex:1;">
-                      <div style="font-weight:700;font-size:0.9rem;">${escapeHtml(p.name || p.title || p.pack_id)}</div>
-                      <div class="muted" style="font-size:0.76rem;">
-                        ${escapeHtml(p.pack_id)} v${escapeHtml(p.pack_version)} · 개념 ${p.concept_count || 0} · 문항 ${p.question_count || 0}
+                      <div style="font-weight:700;font-size:0.88rem;">
+                        ${escapeHtml(p.name || p.title || p.pack_id)}
+                        <span class="pack-status-badge ${isActive ? "active" : "inactive"}">${
+                          isActive ? "활성" : "이전 팩"
+                        }</span>
+                      </div>
+                      <div class="muted" style="font-size:0.75rem;">
+                        ${escapeHtml(p.pack_id)} · v${escapeHtml(p.pack_version)} · 개념 ${p.concept_count || 0} · 문항 ${p.question_count || 0}
                       </div>
                     </div>
-                    <button class="btn btn-secondary btn-xs" data-delete-pack="${escapeHtml(p.pack_id)}" type="button">제거</button>
+                    <button class="btn btn-secondary btn-xs" data-delete-pack="${escapeHtml(p.pack_id)}" type="button">삭제</button>
                   </div>
-                `
-              )
+                `;
+              })
               .join("")
       }
     </div>
 
-    <div class="settings-group-title">백업 · 복구 및 내보내기</div>
+    <!-- [학습 데이터 관리] -->
+    <div class="settings-group-title">학습 데이터 관리 (백업 · 복원)</div>
     <div class="settings-list-card">
       <button id="btn-export-backup" class="settings-row" type="button">
         <span class="settings-row-left">
-          ${svgIcon("upload")}
+          ${svgIcon("download")}
           <span>
-            <div class="settings-row-title">학습 기록 백업 내보내기</div>
-            <div class="settings-row-sub">풀이 기록 · 오답 · 암기요약 핀 JSON 저장</div>
+            <div class="settings-row-title">학습 기록 백업 파일 생성</div>
+            <div class="settings-row-sub">풀이 이력 · 오답노트 · 북마크 · 암기요약 · 진행 중 퀴즈 저장</div>
           </span>
         </span>
         <span class="cert-chevron">${CHEVRON_RIGHT_SVG}</span>
       </button>
       <label class="settings-row" for="input-restore-json">
         <span class="settings-row-left">
-          ${svgIcon("download")}
+          ${svgIcon("upload")}
           <span>
-            <div class="settings-row-title">백업 파일 복구하기</div>
-            <div class="settings-row-sub">SHA-256 무결성 검증 후 안전 복원</div>
+            <div class="settings-row-title">학습 기록 백업 복원</div>
+            <div class="settings-row-sub">백업 JSON 무결성·버전 검증 후 안전 복원</div>
           </span>
         </span>
         <span class="cert-chevron">${CHEVRON_RIGHT_SVG}</span>
       </label>
-      <button id="btn-export-mastery" class="settings-row" type="button">
+      <div class="settings-row static-row">
         <span class="settings-row-left">
-          ${svgIcon("file-text")}
+          ${svgIcon("bar-chart")}
           <span>
-            <div class="settings-row-title">숙지도 암기노트 JSON 내보내기</div>
-            <div class="settings-row-sub">모름 ${mastery.unknown} · 애매함 ${mastery.unsure} 항목</div>
+            <div class="settings-row-title">현재 학습 데이터 현황</div>
+            <div class="settings-row-sub">
+              풀이 ${stats?.totalSubmissions || 0}회 · 오답노트 ${data?.wrongRows.length || 0} · 북마크 ${data?.bookmarkRows.length || 0} · 암기요약 ${data?.manualSummaryCount || 0}
+            </div>
+          </span>
+        </span>
+      </div>
+      <button id="btn-reset-learning-data" class="settings-row" type="button">
+        <span class="settings-row-left">
+          ${svgIcon("refresh")}
+          <span>
+            <div class="settings-row-title" style="color:var(--danger);">학습 기록만 초기화</div>
+            <div class="settings-row-sub">설치된 콘텐츠 팩은 유지하고 풀이·오답·북마크·요약만 초기화</div>
           </span>
         </span>
         <span class="cert-chevron">${CHEVRON_RIGHT_SVG}</span>
@@ -3049,8 +4905,20 @@ function renderSettingsView() {
     </div>
     <input id="input-restore-json" type="file" accept=".json,application/json" class="hidden" />
 
-    <div class="settings-group-title">화면 및 오프라인 정보</div>
+    <!-- [화면 설정] -->
+    <div class="settings-group-title">화면 설정</div>
     <div class="settings-list-card">
+      <div class="settings-row static-row">
+        <span class="settings-row-left">
+          ${svgIcon("moon")}
+          <span class="settings-row-title">다크 모드</span>
+        </span>
+        <button id="btn-toggle-dark" class="toggle-switch ${
+          state.uiPrefs.theme === "dark" ? "on" : ""
+        }" type="button" role="switch" aria-checked="${
+          state.uiPrefs.theme === "dark" ? "true" : "false"
+        }" aria-label="다크 모드 전환"></button>
+      </div>
       <div class="settings-row static-row">
         <span class="settings-row-left">
           ${svgIcon("type")}
@@ -3062,33 +4930,38 @@ function renderSettingsView() {
           <button class="seg-mini-btn ${state.uiPrefs.fontScale === 3 ? "active" : ""}" data-font-btn="3" type="button">크게</button>
         </div>
       </div>
-      <div class="settings-row static-row">
-        <span class="settings-row-left">
-          ${svgIcon("moon")}
-          <span class="settings-row-title">다크 모드</span>
-        </span>
-        <button id="btn-toggle-dark" class="toggle-switch ${
-          state.uiPrefs.theme === "dark" ? "on" : ""
-        }" type="button" role="switch" aria-checked="${
-    state.uiPrefs.theme === "dark" ? "true" : "false"
-  }" aria-label="다크 모드 전환"></button>
-      </div>
+    </div>
+
+    <!-- [앱 정보] -->
+    <div class="settings-group-title">앱 정보</div>
+    <div class="settings-list-card">
       <div class="settings-row static-row">
         <span class="settings-row-left">
           ${svgIcon("cpu")}
           <span>
-            <div class="settings-row-title">앱 버전 · 오프라인 상태</div>
+            <div class="settings-row-title">합격노트 (StudyNote)</div>
             <div class="settings-row-sub">
-              수식: ${isKatexLoaded() ? "KaTeX 로컬" : "내장 폴백"} · 신고: ${reportedList.length}건 · 영구 저장: ${state.storagePersisted ? "승인" : "기본"}
+              앱 v${APP_VERSION} · 콘텐츠 v${escapeHtml(activePackVersion)} · ${state.swReady ? "오프라인 준비 완료" : "로컬 실행"}
             </div>
           </span>
         </span>
-        <span class="muted" style="font-size:0.78rem;font-weight:700;">v${APP_VERSION} · ${
-    state.swReady ? "오프라인 준비" : "로컬"
-  }</span>
+        <span class="muted" style="font-size:0.76rem;font-weight:700;">신고 ${reportedList.length}건</span>
+      </div>
+      <div class="settings-row static-row">
+        <span class="settings-row-left">
+          ${svgIcon("file-text")}
+          <span>
+            <div class="settings-row-title">저작권 · 출처 및 오픈소스 라이선스</div>
+            <div class="settings-row-sub">
+              빈 앱 셸(외부 서버 전송 없음) · 사실 출처: 한국학중앙연구원·국사편찬위원회·국가유산청 · 사진: Wikimedia Commons(개별 라이선스 표기) · 아이콘: Lucide(ISC) · 수식: KaTeX(MIT)
+            </div>
+          </span>
+        </span>
       </div>
     </div>
   `;
+
+  bindSnapshotSyncRetryButton();
 
   document.getElementById("btn-settings-import-any")?.addEventListener("click", () => {
     els.globalZipInput?.click();
@@ -3102,16 +4975,79 @@ function renderSettingsView() {
     handleBackupFileSelect(e.target.files?.[0]);
     e.target.value = "";
   });
-  document.getElementById("btn-export-mastery")?.addEventListener("click", handleMasteryNotesExport);
+
+  document.getElementById("btn-reset-learning-data")?.addEventListener("click", async () => {
+    const ok1 = confirm("풀이 이력, 오답노트, 북마크, 암기 요약본을 모두 초기화할까요? (먼저 백업을 권장합니다)");
+    if (!ok1) return;
+    const ok2 = confirm("정말 초기화하시겠습니까? 이 작업은 백업 파일 없이 되돌릴 수 없습니다.");
+    if (!ok2) return;
+    const outcome = await executeRestoreCommitFlow({
+      abortPreRestoreQueue: async () => {
+        const g = state.quizSync.getGeneration();
+        state.quizSync.markAborted(g, "reset");
+        await state.quizSync.flushFor(g);
+      },
+      commitRestore: () => resetLearningDataAtomic(),
+      invalidateLocalState: () => invalidateAllLocalQuizState(true),
+      broadcastRestore: () => notifyDbChanged("reset_learning"),
+      refreshAfterCommit: () => refreshSnapshot(),
+    });
+    if (outcome.status === "restore_failed") {
+      showToast(`초기화 실패: ${outcome.error?.message || "저장소 오류"}`);
+      return;
+    }
+    if (outcome.status === "restored_refresh_failed") {
+      state.snapshotSyncError =
+        "학습 기록 초기화는 완료되었으나 화면 조회에 실패했습니다. '화면 다시 불러오기'를 눌러 주세요.";
+      showToast("초기화는 완료되었습니다. 화면 다시 불러오기를 눌러 주세요.");
+    } else {
+      state.snapshotSyncError = null;
+      showToast("학습 기록을 초기화했습니다. 설치된 콘텐츠 팩은 유지되었습니다.");
+    }
+    render();
+  });
 
   for (const btn of els.main.querySelectorAll("[data-delete-pack]")) {
     btn.addEventListener("click", async () => {
       const pid = btn.dataset.deletePack;
-      if (!confirm(`학습 팩 '${pid}'을(를) 제거할까요? (풀이 기록과 암기요약 핀은 보존됩니다)`)) return;
-      const res = await deletePackAtomic(pid);
-      notifyDbChanged("pack_delete");
-      await refreshSnapshot();
-      showToast(`팩 제거 완료: ${res.pack_id} (학습 기록 보존됨)`);
+      if (!confirm(`콘텐츠 팩 '${pid}'을(를) 삭제할까요? (기존 학습 기록은 보존됩니다)`)) return;
+      const outcome = await executeRestoreCommitFlow({
+        abortPreRestoreQueue: async () => {
+          const g = state.quizSync.getGeneration();
+          state.quizSync.markAborted(g, "pack_delete");
+          await state.quizSync.flushFor(g);
+        },
+        commitRestore: () => deletePackAtomic(pid),
+        invalidateLocalState: () => {
+          invalidateAllLocalQuizState(true);
+          // Prune deleted pack from in-memory snapshot immediately so stale pack data cannot be reused if refresh fails (Codex §168 #1)
+          if (state.snapshot) {
+            state.snapshot.packs = (state.snapshot.packs || []).filter((p) => p.pack_id !== pid);
+            state.snapshot.packMap?.delete(pid);
+            state.snapshot.questions = (state.snapshot.questions || []).filter((q) => q._pack_id !== pid);
+            state.snapshot.concepts = (state.snapshot.concepts || []).filter((c) => c._pack_id !== pid);
+            if (state.snapshot.storedConceptMap) {
+              for (const [cid, c] of state.snapshot.storedConceptMap.entries()) {
+                if (c?._pack_id === pid) state.snapshot.storedConceptMap.delete(cid);
+              }
+            }
+          }
+        },
+        broadcastRestore: () => notifyDbChanged("pack_delete"),
+        refreshAfterCommit: () => refreshSnapshot(),
+      });
+      if (outcome.status === "restore_failed") {
+        showToast(`팩 삭제 실패: ${outcome.error?.message || "저장소 오류"}`);
+        return;
+      }
+      if (outcome.status === "restored_refresh_failed") {
+        state.snapshotSyncError =
+          "팩 삭제는 완료되었으나 화면 조회에 실패했습니다. '화면 다시 불러오기'를 눌러 주세요.";
+        showToast("팩 삭제는 완료되었습니다. 화면 다시 불러오기를 눌러 주세요.");
+      } else {
+        state.snapshotSyncError = null;
+        showToast(`팩 삭제 완료: ${outcome.result.pack_id} (학습 기록 보존됨)`);
+      }
       render();
     });
   }
@@ -3184,6 +5120,56 @@ function openPastExamModal(examId, existingQuestion = null) {
 }
 
 // ---------------------------------------------------------------------------
+// Pull-to-Refresh & Pinch-Zoom Guard Outside Zoom Viewer (REQ §2, §3)
+// ---------------------------------------------------------------------------
+
+function wireMobileTouchGuards() {
+  let startY = 0;
+  document.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length === 1) {
+        startY = e.touches[0].clientY;
+      }
+    },
+    { passive: true }
+  );
+
+  document.addEventListener(
+    "touchmove",
+    (e) => {
+      // Allow free pinch/drag inside dedicated fullscreen zoom viewer
+      if (e.target && e.target.closest && e.target.closest("#image-zoom-stage")) {
+        return;
+      }
+      // Block unintended 2-finger pinch-zoom on normal app screens (REQ §3)
+      if (e.touches.length > 1) {
+        e.preventDefault();
+        return;
+      }
+      // Block Pull-to-Refresh when already at top and pulling down (REQ §2)
+      const deltaY = e.touches[0].clientY - startY;
+      const inScrollableModal = e.target && e.target.closest && e.target.closest(".modal-card");
+      if (!inScrollableModal && window.scrollY <= 0 && deltaY > 0) {
+        e.preventDefault();
+      }
+    },
+    { passive: false }
+  );
+
+  // Prevent iOS Safari gesturestart pinch-zoom outside viewer
+  document.addEventListener(
+    "gesturestart",
+    (e) => {
+      if (!e.target?.closest?.("#image-zoom-stage")) {
+        e.preventDefault();
+      }
+    },
+    { passive: false }
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Main Render Dispatcher & Global Event Wiring
 // ---------------------------------------------------------------------------
 
@@ -3198,6 +5184,7 @@ function render() {
 }
 
 function wireGlobalEvents() {
+  // Bottom 5-tab navigation
   for (const btn of els.bottomNav.querySelectorAll(".nav-btn")) {
     btn.addEventListener("click", () => {
       const targetTab = btn.dataset.tab;
@@ -3205,14 +5192,16 @@ function wireGlobalEvents() {
         state.conceptReturnContext = null;
       }
       if (targetTab === "concepts" && state.tab === "concepts") {
-        state.conceptNav = { level: "parts", partKey: null, chapterKey: null, conceptId: null, revealedCloze: new Set() };
+        state.conceptNav = { level: "parts", partKey: null, chapterKey: null, focusConceptId: null, revealedCloze: new Set() };
+      }
+      if (targetTab === "study" && state.tab === "study") {
+        state.quizSubView = "hub";
       }
       setTab(targetTab);
     });
   }
 
   els.btnCertSwitcher?.addEventListener("click", openCertSwitcherSheet);
-  els.btnOpenSettings?.addEventListener("click", () => setTab("settings"));
   els.btnOpenSearch?.addEventListener("click", openSearchModal);
 
   els.btnTopTheme?.addEventListener("click", async () => {
@@ -3223,14 +5212,61 @@ function wireGlobalEvents() {
   });
 
   els.btnBack?.addEventListener("click", () => {
-    if (state.tab === "settings") {
-      setTab(state.prevTab || "home");
+    handleAndroidBackAction();
+  });
+
+  // Android Hardware Back & Gesture Back Listener with Exact Guard Sync (Codex §150 #8)
+  window.addEventListener("popstate", () => {
+    if (state.suppressNextPop) {
+      state.suppressNextPop = false;
       return;
     }
-    if (state.tab === "quiz") {
-      clearQuizTimer();
-      setTab(state.prevTab === "quiz" ? "study" : state.prevTab || "study");
+    state.historyGuardActive = false;
+    const handled = handleAndroidBackAction(true);
+    if (handled && !isAtAppRoot()) {
+      syncHistoryGuard();
     }
+  });
+
+  // Active Session Conflict Modal Handlers (Codex §150 #3, §156 #2, §164 #1)
+  els.btnConflictResume?.addEventListener("click", () => {
+    state.pendingNewSession = null;
+    closeModal("session-conflict-modal");
+    resumeActiveQuizFromLatest().catch(() => {});
+  });
+
+  els.btnConflictReplace?.addEventListener("click", async () => {
+    const req = state.pendingNewSession;
+    state.pendingNewSession = null;
+    closeModal("session-conflict-modal");
+    if (req) {
+      await startSession(req.questionIds, req.modeLabel, req.options);
+    }
+  });
+
+  // Instant Quiz Ungraded / Blocked Exit Confirm Modal Handlers (Codex §152 #2, §174 #1)
+  els.btnFinishGotoUngraded?.addEventListener("click", async () => {
+    const mode = state.pendingFinishTarget?.mode || "instant_ungraded";
+    const target = state.pendingUngradedIndex;
+    invalidateFinishConfirmModal();
+    if (mode === "blocked_abandon") {
+      exitBlockedQuizPreservingProgress();
+      return;
+    }
+    if (target >= 0) {
+      await jumpToQuizIndex(target);
+    }
+  });
+
+  els.btnFinishForceEnd?.addEventListener("click", async () => {
+    const pinnedTarget = state.pendingFinishTarget;
+    invalidateFinishConfirmModal();
+    if (!pinnedTarget) return;
+    const msg =
+      pinnedTarget.mode === "blocked_abandon"
+        ? "출제 차단으로 채점 없이 퀴즈를 종료했습니다."
+        : "미채점 문항을 남기고 퀴즈를 종료했습니다.";
+    await finishQuizSessionNow(msg, pinnedTarget);
   });
 
   els.btnHeaderJump?.addEventListener("click", openQuizJumpModal);
@@ -3241,7 +5277,6 @@ function wireGlobalEvents() {
     e.target.value = "";
   });
 
-  // 200ms Debounced Global Search Input
   els.globalSearchInput?.addEventListener("input", (e) => {
     state.searchQuery = e.target.value;
     clearTimeout(state.searchTimer);
@@ -3250,7 +5285,6 @@ function wireGlobalEvents() {
     }, 200);
   });
 
-  // Zoom Controls (100% / 150% / 200%)
   for (const zbtn of els.imageModal.querySelectorAll("[data-zoom-scale]")) {
     zbtn.addEventListener("click", () => setZoomScale(Number(zbtn.dataset.zoomScale)));
   }
@@ -3327,49 +5361,137 @@ function wireGlobalEvents() {
   });
 
   els.btnConfirmRestore?.addEventListener("click", async () => {
-    if (!state.pendingRestorePayload) return;
+    if (state.restoreBusy || !state.pendingRestorePayload) return;
+    const payloadToRestore = state.pendingRestorePayload;
+    state.restoreBusy = true;
     try {
-      const res = await restoreBackupAtomic(state.pendingRestorePayload);
-      state.pendingRestorePayload = null;
-      closeModal("restore-modal");
-      notifyDbChanged("backup_restore");
-      await refreshSnapshot();
-      showToast(`복구 완료 (기록 ${res.restored_logs}건 복원)`);
+      const outcome = await executeRestoreCommitFlow({
+        abortPreRestoreQueue: async () => {
+          const g = state.quizSync.getGeneration();
+          state.quizSync.markAborted(g, "restore");
+          await state.quizSync.flushFor(g);
+        },
+        commitRestore: () => restoreBackupAtomic(payloadToRestore),
+        invalidateLocalState: () => {
+          state.pendingRestorePayload = null;
+          closeModal("restore-modal");
+          invalidateAllLocalQuizState(true);
+        },
+        broadcastRestore: () => notifyDbChanged("backup_restore"),
+        refreshAfterCommit: () => refreshSnapshot(),
+      });
+
+      if (outcome.status === "restore_failed") {
+        showToast(`복원 실패: ${outcome.error?.message || "백업 복원 오류"}`);
+        return;
+      }
+
+      if (outcome.status === "restored_refresh_failed") {
+        state.snapshotSyncError =
+          "백업 복원은 완료되었으나 화면 조회에 실패했습니다. '화면 다시 불러오기'를 눌러 주세요. (재조회 시 복원은 다시 실행되지 않습니다)";
+        showToast("복원은 완료되었습니다. 화면 조회에 실패해 다시 불러오기가 필요합니다.");
+        render();
+        return;
+      }
+
+      state.snapshotSyncError = null;
+      const res = outcome.result;
+      showToast(
+        res.detached_active_session_reason
+          ? `복원 완료 (기록 ${res.restored_logs}건 · 미설치/판본 불일치 진행 세션은 안전 분리됨)`
+          : `복원 완료 (기록 ${res.restored_logs}건 복원)`
+      );
       render();
-    } catch (err) {
-      showToast(`복구 실패: ${err.message}`);
+    } finally {
+      state.restoreBusy = false;
     }
   });
 
   if (syncChannel) {
-    syncChannel.onmessage = () => revalidateActiveView("cross_tab").catch(() => {});
+    syncChannel.onmessage = (ev) => {
+      const detailReason = typeof ev?.data?.reason === "string" ? ev.data.reason : "";
+      const eventTs = ev?.data?.ts ?? null;
+      const eventId = typeof ev?.data?.event_id === "string" ? ev.data.event_id : null;
+      revalidateActiveView("cross_tab", detailReason, eventTs, eventId).catch(() => {});
+    };
   }
   window.addEventListener("storage", (e) => {
-    if (e.key === "studynote_sync_ping") revalidateActiveView("cross_tab_storage").catch(() => {});
-  });
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      const nowKst = getKstDateString();
-      const crossed = nowKst !== state.currentKstDate;
-      state.currentKstDate = nowKst;
-      scheduleNextKstMidnightCheck();
-      revalidateActiveView(crossed ? "kst_midnight" : "visibility").catch(() => {});
+    if (e.key === "studynote_sync_ping") {
+      let detailReason = "";
+      let eventTs = null;
+      let eventId = null;
+      try {
+        const parsed = JSON.parse(e.newValue || "{}");
+        if (typeof parsed?.reason === "string") detailReason = parsed.reason;
+        if (parsed?.ts !== undefined) eventTs = parsed.ts;
+        if (typeof parsed?.event_id === "string") eventId = parsed.event_id;
+      } catch {
+        // Ignore malformed storage payload
+      }
+      revalidateActiveView("cross_tab_storage", detailReason, eventTs, eventId).catch(() => {});
     }
   });
+  window.addEventListener("beforeprint", () => {
+    if (!summaryPrint.isAuthorizedForPrint()) {
+      clearSummaryPrintSheet("unauthorized_beforeprint");
+    }
+  });
+  window.addEventListener("afterprint", () => {
+    clearSummaryPrintSheet("afterprint");
+  });
+  window.addEventListener("pagehide", () => {
+    clearSummaryPrintSheet("pagehide");
+  });
+  window.addEventListener("focus", () => {
+    if (summaryPrint.hasPrintBeenInvoked()) {
+      clearSummaryPrintSheet("window_focus_after_print");
+    }
+  });
+  if (typeof window.matchMedia === "function") {
+    const printMql = window.matchMedia("print");
+    const onPrintMediaChange = (ev) => {
+      if (!ev.matches && summaryPrint.isAuthorizedForPrint()) {
+        clearSummaryPrintSheet("media_print_end");
+      }
+    };
+    if (typeof printMql.addEventListener === "function") {
+      printMql.addEventListener("change", onPrintMediaChange);
+    } else if (typeof printMql.addListener === "function") {
+      printMql.addListener(onPrintMediaChange);
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (summaryPrint.hasPrintBeenInvoked()) {
+        clearSummaryPrintSheet("visibility_after_print");
+      }
+      const nowKst = getKstDateString();
+      if (nowKst !== state.currentKstDate) {
+        state.currentKstDate = nowKst;
+        revalidateActiveView("kst_midnight").catch(() => {});
+      }
+    }
+  });
+
+  wireInteractiveZoomGestures();
+  wireMobileTouchGuards();
 }
 
 async function boot() {
   wireGlobalEvents();
+  await initOfflineKatex();
   await refreshSnapshot();
-  setTab("home");
   scheduleNextKstMidnightCheck();
-  requestPersistentStorage();
-  registerServiceWorkerAsync();
-  initOfflineKatex().then((loaded) => {
-    if (loaded) render();
+  registerServiceWorkerAsync().then(() => {
+    if (state.tab === "settings") render();
   });
+  requestPersistentStorage();
+  setTab("home", { skipHistory: true });
 }
 
 boot().catch((err) => {
-  els.main.innerHTML = `<div class="banner danger">앱 초기화 오류: ${escapeHtml(err.message)}</div>`;
+  console.error(err);
+  if (els.main) {
+    els.main.innerHTML = `<div class="banner danger">앱 초기화 오류: ${escapeHtml(err.message)}</div>`;
+  }
 });
