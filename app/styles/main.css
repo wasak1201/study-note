@@ -1,13 +1,13 @@
 /* StudyNote v1.4.0 — Multi-Cert Mobile Study & Quiz PWA (Warm Paper & Soft Sage) */
 :root {
   --cert-accent: #3B6352;
-  --bg: #F7F5F0;
+  --bg: color-mix(in srgb, var(--cert-accent) 6%, #F7F5F0);
   --surface: #FFFFFF;
-  --surface-tint: #EFECE4;
-  --surface-subtle: #F3EFE7;
-  --surface-accent: color-mix(in srgb, var(--cert-accent) 9%, #FFFFFF);
-  --border: #E5DFD3;
-  --divider: #E5DFD3;
+  --surface-tint: color-mix(in srgb, var(--cert-accent) 8%, #EFECE4);
+  --surface-subtle: color-mix(in srgb, var(--cert-accent) 5%, #F3EFE7);
+  --surface-accent: color-mix(in srgb, var(--cert-accent) 10%, #FFFFFF);
+  --border: color-mix(in srgb, var(--cert-accent) 9%, #E5DFD3);
+  --divider: var(--border);
   --text: #22201C;
   --text-muted: #6C665C;
   --primary: var(--cert-accent);
@@ -41,13 +41,13 @@
 }
 
 body[data-theme="dark"] {
-  --bg: #161513;
-  --surface: #201E1B;
-  --surface-tint: #2A2723;
-  --surface-subtle: #26231F;
+  --bg: color-mix(in srgb, var(--cert-accent) 9%, #161513);
+  --surface: color-mix(in srgb, var(--cert-accent) 4%, #201E1B);
+  --surface-tint: color-mix(in srgb, var(--cert-accent) 12%, #2A2723);
+  --surface-subtle: color-mix(in srgb, var(--cert-accent) 8%, #26231F);
   --surface-accent: color-mix(in srgb, var(--cert-accent) 22%, #201E1B);
-  --border: #332F29;
-  --divider: #332F29;
+  --border: color-mix(in srgb, var(--cert-accent) 14%, #332F29);
+  --divider: var(--border);
   --text: #F2EFE8;
   --text-muted: #A9A297;
   --primary: color-mix(in srgb, var(--cert-accent) 72%, #FFFFFF);
@@ -110,7 +110,7 @@ html, body {
   position: sticky;
   top: 0;
   z-index: 25;
-  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  background: color-mix(in srgb, color-mix(in srgb, var(--cert-accent) 9%, var(--bg)) 92%, transparent);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
@@ -3650,4 +3650,106 @@ textarea,
   font-size: 0.68rem;
   font-weight: 800;
   vertical-align: middle;
+}
+
+
+/* ============================================================================
+   v1.6.3 — Chapter Sub-Concept Selector (카드별 보기 / 전체 한눈에 보기)
+   ============================================================================ */
+.chapter-sub-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+.chapter-sub-mode-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chapter-sub-mode-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  border-radius: var(--radius-pill);
+  padding: 6px 13px;
+  font-size: 0.8rem;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.chapter-sub-mode-btn.active {
+  background: var(--primary);
+  color: var(--primary-fg);
+  border-color: var(--primary);
+}
+.chapter-sub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.chapter-sub-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--shadow-card);
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+}
+.chapter-sub-card:active {
+  transform: scale(0.985);
+}
+.chapter-sub-card.active {
+  background: var(--primary);
+  color: var(--primary-fg);
+  border-color: var(--primary);
+}
+.chapter-sub-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 4px;
+}
+.chapter-sub-num {
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: var(--primary);
+}
+.chapter-sub-card.active .chapter-sub-num {
+  color: rgba(255, 255, 255, 0.86);
+}
+.chapter-sub-pin-dot {
+  font-size: 0.74rem;
+  color: var(--warning);
+}
+.chapter-sub-card.active .chapter-sub-pin-dot {
+  color: #FFE082;
+}
+.chapter-sub-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  line-height: 1.38;
+  word-break: keep-all;
+}
+.chapter-sub-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
 }

@@ -3412,3 +3412,31 @@ test("32. v1.6.2 Regressions: CA1 Enriched 7-Field Rendering, XSS Safety, 60-Que
   assert.ok(ca1PdfHtml.includes("CBT 포인트:"));
   assert.ok(!ca1PdfHtml.includes("<script>") && !ca1PdfHtml.includes("<img"));
 });
+
+test("33. v1.6.3 Regressions: Cert Switch History Rewind, Tier-1 Dynamic Cert Background & Chapter Sub-Concept Selector", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "app/js/app.js"), "utf-8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "app/styles/main.css"), "utf-8");
+  const swSrc = fs.readFileSync(path.join(ROOT, "app/sw.js"), "utf-8");
+
+  // 1. Cert switch & modal close cleanly rewind SPA history depth (no back-button accumulation)
+  assert.match(appSrc, /function rewindSpaHistoryToDepth\(/);
+  assert.match(appSrc, /closeModal\("cert-sheet-modal",\s*\{\s*skipHistoryRewind:\s*true\s*\}\)/);
+  assert.match(appSrc, /rewindSpaHistoryToRoot\(\)/);
+  assert.match(appSrc, /state\.pendingHistoryReplace/);
+
+  // 2. Tier-1 (6% light / 9% dark) cert-scoped global background color & dynamic meta theme-color
+  assert.match(cssSrc, /--bg:\s*color-mix\(in srgb,\s*var\(--cert-accent\)\s*6%,\s*#F7F5F0\)/);
+  assert.match(cssSrc, /--bg:\s*color-mix\(in srgb,\s*var\(--cert-accent\)\s*9%,\s*#161513\)/);
+  assert.match(appSrc, /function mixHexColor\(/);
+
+  // 3. Chapter sub-concept selector (카드별 보기 / N개 한눈에 보기) & card grid
+  assert.match(appSrc, /data-sub-view-mode="card"/);
+  assert.match(appSrc, /data-sub-view-mode="all"/);
+  assert.match(appSrc, /data-select-sub=/);
+  assert.match(appSrc, /id="btn-sub-prev"/);
+  assert.match(appSrc, /id="btn-sub-next"/);
+  assert.match(cssSrc, /\.chapter-sub-grid\s*\{/);
+
+  // 4. Service Worker cache version bumped to v1.6.3
+  assert.match(swSrc, /v1\.6\.3-/);
+});

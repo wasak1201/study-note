@@ -404,9 +404,27 @@ function replaceSpaHistory(overrides = {}) {
   }
 }
 
-function rewindSpaHistoryToRoot() {
+function rewindSpaHistoryToDepth(targetDepth = 0, overrides = {}) {
+  const safeTarget = Math.max(0, Number(targetDepth) || 0);
   const prevDepth = state.historyDepth;
-  const rootEntry = captureCurrentHistoryEntry(0, {
+  const targetEntry = captureCurrentHistoryEntry(safeTarget, overrides);
+  state.historyDepth = safeTarget;
+  state.historyEntry = targetEntry;
+  if (typeof window !== "undefined" && window.history) {
+    const delta = prevDepth - safeTarget;
+    if (delta > 0 && typeof window.history.go === "function") {
+      state.suppressNextPop = true;
+      state.pendingHistoryReplace = targetEntry;
+      window.history.go(-delta);
+    } else if (typeof window.history.replaceState === "function") {
+      state.pendingHistoryReplace = null;
+      window.history.replaceState(targetEntry, "");
+    }
+  }
+}
+
+function rewindSpaHistoryToRoot() {
+  rewindSpaHistoryToDepth(0, {
     tab: "home",
     quizSubView: "hub",
     conceptLevel: "parts",
@@ -417,16 +435,6 @@ function rewindSpaHistoryToRoot() {
     enteredViaChapters: false,
     returnContext: null,
   });
-  state.historyDepth = 0;
-  state.historyEntry = rootEntry;
-  if (typeof window !== "undefined" && window.history) {
-    if (prevDepth > 0 && typeof window.history.go === "function") {
-      state.suppressNextPop = true;
-      window.history.go(-prevDepth);
-    } else if (typeof window.history.replaceState === "function") {
-      window.history.replaceState(rootEntry, "");
-    }
-  }
 }
 
 function closeAllModalsForPopState(keepModalId = null) {
@@ -477,7 +485,12 @@ function closeModal(id, options = {}) {
     requestAnimationFrame(() => window.scrollTo({ top: restoreY, behavior: "instant" }));
   }
   if (!options.fromPopState && state.historyEntry?.modalId === id) {
-    replaceSpaHistory({ modalId: getTopOpenModalId() });
+    const remainingModal = getTopOpenModalId();
+    if (!options.skipHistoryRewind && state.historyDepth > 0) {
+      rewindSpaHistoryToDepth(state.historyDepth - 1, { modalId: remainingModal });
+    } else {
+      replaceSpaHistory({ modalId: remainingModal });
+    }
   }
 }
 
@@ -695,6 +708,16 @@ function getActiveCert() {
   return certs.find((c) => c.cert_id === sel) || certs[0];
 }
 
+function mixHexColor(hexA, hexB, weightA = 0.09) {
+  const cleanA = String(hexA || "").replace("#", "");
+  const cleanB = String(hexB || "").replace("#", "");
+  if (cleanA.length !== 6 || cleanB.length !== 6) return hexB;
+  const r = Math.round(parseInt(cleanA.slice(0, 2), 16) * weightA + parseInt(cleanB.slice(0, 2), 16) * (1 - weightA));
+  const g = Math.round(parseInt(cleanA.slice(2, 4), 16) * weightA + parseInt(cleanB.slice(2, 4), 16) * (1 - weightA));
+  const b = Math.round(parseInt(cleanA.slice(4, 6), 16) * weightA + parseInt(cleanB.slice(4, 6), 16) * (1 - weightA));
+  return `#${[r, g, b].map((v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, "0")).join("")}`;
+}
+
 function applyUiPrefs() {
   const isDark = state.uiPrefs.theme === "dark";
   const activeCert = getActiveCert();
@@ -706,7 +729,8 @@ function applyUiPrefs() {
   document.body.dataset.theme = isDark ? "dark" : "light";
 
   if (els.metaThemeColor) {
-    els.metaThemeColor.setAttribute("content", isDark ? "#161513" : "#F7F5F0");
+    const tintedTop = mixHexColor(accent, isDark ? "#161513" : "#F7F5F0", isDark ? 0.11 : 0.09);
+    els.metaThemeColor.setAttribute("content", tintedTop);
   }
   if (els.topThemeIco) {
     els.topThemeIco.innerHTML = `<use href="./icons/sprite.svg#icon-${isDark ? "sun" : "moon"}"/>`;
@@ -774,11 +798,26 @@ async function switchActiveCert(certId) {
   state.conceptReturnContext = null;
   await setSetting("ui_prefs", state.uiPrefs);
   applyUiPrefs();
-  closeModal("cert-sheet-modal");
+  closeModal("cert-sheet-modal", { skipHistoryRewind: true });
   if (state.tab === "quiz") {
     state.quiz = null;
     setTab("home");
+  } else if (state.tab === "home") {
+    rewindSpaHistoryToRoot();
+    render();
   } else {
+    // Non-home top-level tab resets to its clean root (depth 1: Home -> current tab) without accumulating modal entries
+    rewindSpaHistoryToDepth(Math.min(state.historyDepth, 1), {
+      tab: state.tab,
+      quizSubView: "hub",
+      conceptLevel: "parts",
+      partKey: null,
+      chapterKey: null,
+      conceptId: null,
+      modalId: null,
+      enteredViaChapters: false,
+      returnContext: null,
+    });
     render();
   }
 }
@@ -1978,9 +2017,67 @@ async function renderConceptsView() {
       ? { s1: "핵심 원리 및 설명", s2: "관련 도판 · 공식 · 수치", s3: "단위 · 계산 함정" }
       : { s1: "핵심 흐름 및 설명", s2: "관련 사진 · 도판 · 연표 · 비교표", s3: "함정 및 암기 팁" };
 
-  // Render all concepts of this chapter continuously
+  // Render selected sub-concept card OR all concepts in this chapter (v1.6.3 sub-concept selector)
+  const isMultiSub = chapterObj.concepts.length > 1;
+  const detailViewMode = isMultiSub ? state.conceptDetailViewMode || "card" : "all";
+  let activeSubIdx = state.conceptNav.focusConceptId
+    ? chapterObj.concepts.findIndex((c) => c.conceptId === state.conceptNav.focusConceptId)
+    : 0;
+  if (activeSubIdx < 0) activeSubIdx = 0;
+  const activeSubConcept = chapterObj.concepts[activeSubIdx];
+  const conceptsToRender = detailViewMode === "card" ? [activeSubConcept] : chapterObj.concepts;
+
+  const parseSubTitleParts = (rawTitle, fallbackIdx) => {
+    const clean = String(rawTitle || "").trim();
+    const m = clean.match(/^(\d+(?:-\d+)?\.)\s*(.+)$/);
+    if (m) return { num: m[1], text: m[2] };
+    return { num: `${fallbackIdx + 1}.`, text: clean };
+  };
+
+  const subSelectorHtml = isMultiSub
+    ? `
+      <section class="chapter-sub-selector" aria-label="세부 개념 선택">
+        <div class="chapter-sub-mode-row">
+          <button class="chapter-sub-mode-btn ${detailViewMode === "card" ? "active" : ""}" type="button" data-sub-view-mode="card" aria-pressed="${detailViewMode === "card" ? "true" : "false"}">카드별 보기</button>
+          <button class="chapter-sub-mode-btn ${detailViewMode === "all" ? "active" : ""}" type="button" data-sub-view-mode="all" aria-pressed="${detailViewMode === "all" ? "true" : "false"}">${chapterObj.concepts.length}개 한눈에 보기</button>
+        </div>
+        <div class="chapter-sub-grid">
+          ${chapterObj.concepts
+            .map((c, idx) => {
+              const partsT = parseSubTitleParts(c.title, idx);
+              const isSelected = detailViewMode === "card" && idx === activeSubIdx;
+              const isSubPinned = isConceptInManualSummary(notesMap[c.conceptId]);
+              return `
+                <button class="chapter-sub-card ${isSelected ? "active" : ""}" type="button" data-select-sub="${escapeHtml(c.conceptId)}" aria-pressed="${isSelected ? "true" : "false"}">
+                  <div class="chapter-sub-card-top">
+                    <span class="chapter-sub-num">${escapeHtml(partsT.num)}</span>
+                    ${isSubPinned ? `<span class="chapter-sub-pin-dot" title="요약 담김">★</span>` : ""}
+                  </div>
+                  <div class="chapter-sub-title">${escapeHtml(partsT.text)}</div>
+                </button>
+              `;
+            })
+            .join("")}
+        </div>
+      </section>
+    `
+    : "";
+
+  const prevSub = isMultiSub && detailViewMode === "card" && activeSubIdx > 0 ? chapterObj.concepts[activeSubIdx - 1] : null;
+  const nextSub = isMultiSub && detailViewMode === "card" && activeSubIdx + 1 < chapterObj.concepts.length ? chapterObj.concepts[activeSubIdx + 1] : null;
+  const subPagerHtml =
+    isMultiSub && detailViewMode === "card"
+      ? `
+        <div class="chapter-sub-pager">
+          <button id="btn-sub-prev" class="btn btn-secondary btn-xs" type="button" ${!prevSub ? "disabled" : ""}>← 이전 세부 개념</button>
+          <span class="muted" style="font-size:0.78rem;font-weight:700;">${activeSubIdx + 1} / ${chapterObj.concepts.length}</span>
+          <button id="btn-sub-next" class="btn btn-secondary btn-xs" type="button" ${!nextSub ? "disabled" : ""}>다음 세부 개념 →</button>
+        </div>
+      `
+      : "";
+
   const conceptBlocksHtml = [];
-  for (const concept of chapterObj.concepts) {
+  for (const concept of conceptsToRender) {
     const note = notesMap[concept.conceptId] || {};
     const isPinned = isConceptInManualSummary(note);
     const mediaHtml = await renderMediaListHtml(
@@ -2116,7 +2213,11 @@ async function renderConceptsView() {
       <h2 class="chapter-hero-title">${escapeHtml(chapterObj.chapterTitle)}</h2>
     </div>
 
+    ${subSelectorHtml}
+
     ${conceptBlocksHtml.join("")}
+
+    ${subPagerHtml}
 
     <div class="card" style="padding:10px 12px;margin-top:10px;">
       <div class="textbook-bottom-bar-row">
@@ -2135,6 +2236,53 @@ async function renderConceptsView() {
 
   document.getElementById("btn-detail-back")?.addEventListener("click", () => {
     handleAndroidBackAction();
+  });
+
+  // Sub-concept view mode toggle (카드별 보기 / N개 한눈에 보기) & card selector (v1.6.3)
+  for (const mbtn of els.main.querySelectorAll("[data-sub-view-mode]")) {
+    mbtn.addEventListener("click", async () => {
+      const nextMode = mbtn.dataset.subViewMode === "all" ? "all" : "card";
+      if (state.conceptDetailViewMode === nextMode) return;
+      state.conceptDetailViewMode = nextMode;
+      if (nextMode === "card" && !state.conceptNav.focusConceptId && activeSubConcept) {
+        state.conceptNav.focusConceptId = activeSubConcept.conceptId;
+      }
+      await renderConceptsView();
+    });
+  }
+
+  for (const sbtn of els.main.querySelectorAll("[data-select-sub]")) {
+    sbtn.addEventListener("click", async () => {
+      const cid = sbtn.dataset.selectSub;
+      if (!cid) return;
+      state.conceptNav.focusConceptId = cid;
+      if (detailViewMode === "all") {
+        const anchor = document.getElementById(`concept-anchor-${cid}`);
+        if (anchor) {
+          anchor.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      } else {
+        await renderConceptsView();
+        const anchor = document.getElementById(`concept-anchor-${cid}`);
+        if (anchor) {
+          anchor.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+    });
+  }
+
+  document.getElementById("btn-sub-prev")?.addEventListener("click", async () => {
+    if (!prevSub) return;
+    state.conceptNav.focusConceptId = prevSub.conceptId;
+    await renderConceptsView();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  });
+
+  document.getElementById("btn-sub-next")?.addEventListener("click", async () => {
+    if (!nextSub) return;
+    state.conceptNav.focusConceptId = nextSub.conceptId;
+    await renderConceptsView();
+    window.scrollTo({ top: 0, behavior: "instant" });
   });
 
   // Individual concept manual Memorization Summary toggle (REQ §8, §16)
@@ -5517,6 +5665,11 @@ function wireGlobalEvents() {
   window.addEventListener("popstate", (ev) => {
     if (state.suppressNextPop) {
       state.suppressNextPop = false;
+      if (state.pendingHistoryReplace && typeof window.history?.replaceState === "function") {
+        const entryToSync = state.pendingHistoryReplace;
+        state.pendingHistoryReplace = null;
+        window.history.replaceState(entryToSync, "");
+      }
       return;
     }
     applySpaHistoryState(ev.state);
