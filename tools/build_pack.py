@@ -360,6 +360,10 @@ def build_pack(
         "questions_sha256": _sha256_bytes(questions_bytes),
         "concepts_sha256": _sha256_bytes(concepts_bytes),
     }
+    for opt_key in ("name", "short_name", "icon", "accent_color", "study_type"):
+        opt_val = src_manifest.get(opt_key)
+        if isinstance(opt_val, str) and opt_val.strip():
+            pack_manifest[opt_key] = opt_val.strip()
     manifest_bytes = (json.dumps(pack_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
     output_zip.parent.mkdir(parents=True, exist_ok=True)

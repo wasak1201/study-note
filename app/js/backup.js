@@ -1,6 +1,8 @@
 import {
   APP_VERSION,
   BACKUP_FORMAT_VERSION,
+  CA1_CANONICAL_PARTS,
+  CA1_MOCK_EXAM_CONFIG,
   KH_MOCK_EXAM_CONFIG,
   getKstIsoNow,
   isValidIsoDateTime,
@@ -14,10 +16,14 @@ import {
   isQuestionInWrongNote,
 } from "./engine.js";
 import {
+  buildMockSummaryFromGraded,
+  evaluateCa1Result,
   evaluateKhGrade,
   gradeRealisticMockExam,
   isValidAnswerTokenForQuestion,
   isValidFiveChoiceMcq,
+  isValidFourChoiceMcq,
+  validateCa1SubjectDistribution,
   validateMockPointMap,
 } from "./mock_exam.js";
 
@@ -379,7 +385,8 @@ export function assessActiveSessionRestore(s, context = {}) {
   });
   if (resultsErr) return { status: "invalid", error: resultsErr };
 
-  // Point map & distribution validation
+  // Point map, distribution & total_points validation (Codex v1.6.2 D06)
+  let expectedTotalPoints = null;
   if (quizMode === "mock" && s.exam_id === "kh-advanced") {
     if (len !== KH_MOCK_EXAM_CONFIG.totalQuestions) {
       return {
@@ -391,6 +398,19 @@ export function assessActiveSessionRestore(s, context = {}) {
     if (!ptCheck.ok) {
       return { status: "invalid", error: `active_session.point_map 오류: ${ptCheck.reason}` };
     }
+    expectedTotalPoints = ptCheck.totalPoints;
+  } else if (quizMode === "mock" && s.exam_id === "ca1-written") {
+    if (len !== CA1_MOCK_EXAM_CONFIG.totalQuestions) {
+      return {
+        status: "invalid",
+        error: `컴활 1급 필기 모의고사 세션은 정확히 ${CA1_MOCK_EXAM_CONFIG.totalQuestions}문항이어야 합니다 (현재 ${len}문항).`,
+      };
+    }
+    const ptCheck = validateMockPointMap(s.question_ids, s.point_map, "ca1-written");
+    if (!ptCheck.ok) {
+      return { status: "invalid", error: `active_session.point_map 오류: ${ptCheck.reason}` };
+    }
+    expectedTotalPoints = ptCheck.totalPoints;
   } else if (s.point_map !== undefined && s.point_map !== null) {
     if (!isPlainObject(s.point_map)) {
       return { status: "invalid", error: "active_session.point_map은 객체여야 합니다." };
@@ -400,6 +420,19 @@ export function assessActiveSessionRestore(s, context = {}) {
       if (!ptCheck.ok) {
         return { status: "invalid", error: `active_session.point_map 오류: ${ptCheck.reason}` };
       }
+      expectedTotalPoints = ptCheck.totalPoints;
+    }
+  }
+
+  if (s.total_points !== undefined && s.total_points !== null) {
+    if (!isPositiveInt(s.total_points)) {
+      return { status: "invalid", error: "active_session.total_points는 양의 정수여야 합니다." };
+    }
+    if (expectedTotalPoints !== null && s.total_points !== expectedTotalPoints) {
+      return {
+        status: "invalid",
+        error: `active_session.total_points(${s.total_points})가 문항 배점 합계(${expectedTotalPoints})와 불일치합니다.`,
+      };
     }
   }
 
@@ -484,23 +517,7 @@ export function assessActiveSessionRestore(s, context = {}) {
           error: `active_session.mock_summary 집계(${ms.correctCount}/${ms.total}, ${ms.score}/${ms.maxPoints}점)가 문항별 채점 결과(${calcCorrect}/${len}, ${calcScore}/${calcMaxPoints}점)와 불일치합니다.`,
         };
       }
-      if (s.exam_id === "kh-advanced") {
-        if (ms.maxPoints !== KH_MOCK_EXAM_CONFIG.totalPoints) {
-          return {
-            status: "invalid",
-            error: `한국사 심화 모의고사 만점은 ${KH_MOCK_EXAM_CONFIG.totalPoints}점이어야 합니다.`,
-          };
-        }
-        const expectedTier = evaluateKhGrade(calcScore);
-        if (ms.grade !== expectedTier.grade || ms.passed !== expectedTier.passed) {
-          return {
-            status: "invalid",
-            error: `active_session.mock_summary 등급('${ms.grade}')이 점수(${calcScore}점, 기대 '${expectedTier.grade}')와 불일치합니다.`,
-          };
-        }
-      }
-
-      // Structural & internal-sum validation of accuracy, partBreakdown, weakParts (Codex §156 #1)
+      // Structural & internal-sum validation of accuracy, partBreakdown FIRST (Codex §156 #1, v1.6.2 D05)
       const calcAccuracy = len > 0 ? Math.round((calcCorrect / len) * 1000) / 10 : 0;
       if (ms.accuracy !== undefined && (typeof ms.accuracy !== "number" || !Number.isFinite(ms.accuracy) || ms.accuracy !== calcAccuracy)) {
         return {
@@ -548,6 +565,12 @@ export function assessActiveSessionRestore(s, context = {}) {
               error: `active_session.mock_summary.partBreakdown[${pi}] 정답률(${row.accuracy}%)이 수치(${rowAcc}%)와 불일치합니다.`,
             };
           }
+          if (row.subjectFailed !== undefined && typeof row.subjectFailed !== "boolean") {
+            return {
+              status: "invalid",
+              error: `active_session.mock_summary.partBreakdown[${pi}].subjectFailed는 불리언이어야 합니다.`,
+            };
+          }
           pbTotal += row.total;
           pbCorrect += row.correct;
           pbWrong += row.wrong;
@@ -568,6 +591,110 @@ export function assessActiveSessionRestore(s, context = {}) {
             status: "invalid",
             error: "active_session.mock_summary.partBreakdown 영역별 합계가 모의고사 전체 집계와 불일치합니다.",
           };
+        }
+      }
+
+      if (s.exam_id === "kh-advanced") {
+        if (ms.maxPoints !== KH_MOCK_EXAM_CONFIG.totalPoints) {
+          return {
+            status: "invalid",
+            error: `한국사 심화 모의고사 만점은 ${KH_MOCK_EXAM_CONFIG.totalPoints}점이어야 합니다.`,
+          };
+        }
+        const expectedTier = evaluateKhGrade(calcScore);
+        if (ms.grade !== expectedTier.grade || ms.passed !== expectedTier.passed) {
+          return {
+            status: "invalid",
+            error: `active_session.mock_summary 등급('${ms.grade}')이 점수(${calcScore}점, 기대 '${expectedTier.grade}')와 불일치합니다.`,
+          };
+        }
+      } else if (s.exam_id === "ca1-written") {
+        if (ms.maxPoints !== CA1_MOCK_EXAM_CONFIG.totalPoints) {
+          return {
+            status: "invalid",
+            error: `컴활 1급 필기 모의고사 총 배점은 ${CA1_MOCK_EXAM_CONFIG.totalPoints}점이어야 합니다.`,
+          };
+        }
+        // Always verify averageScore against calcScore/3 even if partBreakdown is omitted (Codex v1.6.2 D03)
+        const calcCa1Avg = Math.round((calcScore / CA1_MOCK_EXAM_CONFIG.subjectCount) * 10) / 10;
+        if (
+          ms.averageScore !== undefined &&
+          ms.averageScore !== null &&
+          (typeof ms.averageScore !== "number" || !Number.isFinite(ms.averageScore) || ms.averageScore !== calcCa1Avg)
+        ) {
+          return {
+            status: "invalid",
+            error: `active_session.mock_summary.averageScore(${ms.averageScore})가 총점 기준 평균(${calcCa1Avg}점)과 불일치합니다.`,
+          };
+        }
+        if (ms.hasSubjectFail !== undefined && typeof ms.hasSubjectFail !== "boolean") {
+          return { status: "invalid", error: "active_session.mock_summary.hasSubjectFail은 불리언이어야 합니다." };
+        }
+        if (ms.failedSubjects !== undefined && !Array.isArray(ms.failedSubjects)) {
+          return { status: "invalid", error: "active_session.mock_summary.failedSubjects는 배열이어야 합니다." };
+        }
+        if (Array.isArray(ms.partBreakdown)) {
+          const validSubjectIds = new Set(CA1_CANONICAL_PARTS.map((p) => p.unit_id));
+          const seenSubjectIds = new Set(ms.partBreakdown.map((r) => r.unit_id));
+          const isFullThreeSubjects =
+            ms.partBreakdown.length === CA1_MOCK_EXAM_CONFIG.subjectCount &&
+            CA1_CANONICAL_PARTS.every(
+              (p) =>
+                seenSubjectIds.has(p.unit_id) &&
+                ms.partBreakdown.some(
+                  (r) =>
+                    r.unit_id === p.unit_id &&
+                    r.total === p.mock_quota &&
+                    r.maxPoints === CA1_MOCK_EXAM_CONFIG.subjectMaxPoints
+                )
+            ) &&
+            ms.partBreakdown.every((r) => validSubjectIds.has(r.unit_id));
+          if (!isFullThreeSubjects) {
+            return {
+              status: "invalid",
+              error: "컴활 1급 필기 모의고사 partBreakdown은 3개 과목 각 20문항·100점 만점이어야 합니다.",
+            };
+          }
+          for (let pi = 0; pi < ms.partBreakdown.length; pi++) {
+            const row = ms.partBreakdown[pi];
+            const expSubjFail = row.earnedPoints < CA1_MOCK_EXAM_CONFIG.subjectPassMin;
+            if (row.subjectFailed !== undefined && row.subjectFailed !== expSubjFail) {
+              return {
+                status: "invalid",
+                error: `active_session.mock_summary.partBreakdown[${pi}].subjectFailed(${row.subjectFailed})가 점수(${row.earnedPoints}점) 기준(${expSubjFail})과 불일치합니다.`,
+              };
+            }
+          }
+          const expectedCa1 = evaluateCa1Result(ms.partBreakdown);
+          if (
+            ms.grade !== expectedCa1.grade ||
+            ms.passed !== expectedCa1.passed ||
+            (ms.averageScore !== undefined && ms.averageScore !== expectedCa1.averageScore) ||
+            (ms.hasSubjectFail !== undefined && ms.hasSubjectFail !== expectedCa1.hasSubjectFail)
+          ) {
+            return {
+              status: "invalid",
+              error: `active_session.mock_summary 판정('${ms.grade}', 평균 ${ms.averageScore}, 과락 ${ms.hasSubjectFail})이 과목별 기준(기대 '${expectedCa1.grade}', 평균 ${expectedCa1.averageScore}, 과락 ${expectedCa1.hasSubjectFail})과 불일치합니다.`,
+            };
+          }
+          if (Array.isArray(ms.failedSubjects)) {
+            if (ms.failedSubjects.length !== expectedCa1.failedSubjects.length) {
+              return {
+                status: "invalid",
+                error: `active_session.mock_summary.failedSubjects 수(${ms.failedSubjects.length})가 실제 과락 과목 수(${expectedCa1.failedSubjects.length})와 불일치합니다.`,
+              };
+            }
+            for (let fi = 0; fi < expectedCa1.failedSubjects.length; fi++) {
+              const gotF = ms.failedSubjects[fi];
+              const expF = expectedCa1.failedSubjects[fi];
+              if (!isPlainObject(gotF) || gotF.unit_id !== expF.unit_id || Number(gotF.earnedPoints) !== expF.earnedPoints) {
+                return {
+                  status: "invalid",
+                  error: `active_session.mock_summary.failedSubjects[${fi}] 항목이 실제 과락 과목과 불일치합니다.`,
+                };
+              }
+            }
+          }
         }
       }
       if (ms.weakParts !== undefined) {
@@ -640,6 +767,12 @@ export function assessActiveSessionRestore(s, context = {}) {
           error: `active_session 문항(${qid})이 유효한 5지선다 객관식이 아닙니다.`,
         };
       }
+      if (quizMode === "mock" && s.exam_id === "ca1-written" && !isValidFourChoiceMcq(q)) {
+        return {
+          status: "invalid",
+          error: `active_session 문항(${qid})이 유효한 4지선다 객관식이 아닙니다.`,
+        };
+      }
       if (s.mock_answers && Object.prototype.hasOwnProperty.call(s.mock_answers, String(i))) {
         const chk = isValidAnswerTokenForQuestion(q, s.mock_answers[i]);
         if (!chk.ok) return { status: "invalid", error: `active_session.mock_answers[${i}]: ${chk.reason}` };
@@ -670,6 +803,14 @@ export function assessActiveSessionRestore(s, context = {}) {
         missingIds,
         revisionMismatches,
       };
+    }
+
+    // Validate CA1 3-subject × 20-question distribution for BOTH unsubmitted and submitted sessions (Codex v1.6.2 D04)
+    if (quizMode === "mock" && s.exam_id === "ca1-written") {
+      const subjCheck = validateCa1SubjectDistribution(installedQuestions);
+      if (!subjCheck.ok) {
+        return { status: "invalid", error: `active_session 과목 구성 오류: ${subjCheck.reason}` };
+      }
     }
 
     // All questions installed with exact matching revisions -> authoritatively re-grade submitted mock!
@@ -707,15 +848,35 @@ export function assessActiveSessionRestore(s, context = {}) {
         ms.maxPoints !== regraded.maxPoints ||
         ms.grade !== regraded.grade ||
         ms.passed !== regraded.passed ||
-        (ms.accuracy !== undefined && ms.accuracy !== regraded.accuracy)
+        (ms.accuracy !== undefined && ms.accuracy !== regraded.accuracy) ||
+        (ms.averageScore !== undefined && ms.averageScore !== regraded.averageScore) ||
+        (ms.hasSubjectFail !== undefined && ms.hasSubjectFail !== regraded.hasSubjectFail)
       ) {
         return {
           status: "invalid",
           error: `제출 완료 모의고사 요약(${ms.score}/${ms.maxPoints}점, ${ms.grade})이 재채점 결과(${regraded.score}/${regraded.maxPoints}점, ${regraded.grade})와 불일치합니다.`,
         };
       }
+      if (Array.isArray(ms.failedSubjects)) {
+        if (ms.failedSubjects.length !== regraded.failedSubjects.length) {
+          return {
+            status: "invalid",
+            error: `제출 완료 모의고사 과락 과목 수(${ms.failedSubjects.length})가 재채점 결과(${regraded.failedSubjects.length})와 불일치합니다.`,
+          };
+        }
+        for (let fi = 0; fi < regraded.failedSubjects.length; fi++) {
+          const gotF = ms.failedSubjects[fi];
+          const expF = regraded.failedSubjects[fi];
+          if (!isPlainObject(gotF) || gotF.unit_id !== expF.unit_id || Number(gotF.earnedPoints) !== expF.earnedPoints) {
+            return {
+              status: "invalid",
+              error: `제출 완료 모의고사 과락 과목('${gotF?.unit_id}')이 재채점 결과와 불일치합니다.`,
+            };
+          }
+        }
+      }
 
-      // Cross-verify partBreakdown & weakParts against authoritative re-grade row by row (Codex §156 #1)
+      // Cross-verify partBreakdown & weakParts against authoritative re-grade row by row (Codex §156 #1, v1.6.2 D03)
       if (Array.isArray(ms.partBreakdown)) {
         if (ms.partBreakdown.length !== regraded.partBreakdown.length) {
           return {
@@ -734,7 +895,8 @@ export function assessActiveSessionRestore(s, context = {}) {
             got.unanswered !== exp.unanswered ||
             got.earnedPoints !== exp.earnedPoints ||
             got.maxPoints !== exp.maxPoints ||
-            got.accuracy !== exp.accuracy
+            got.accuracy !== exp.accuracy ||
+            (got.subjectFailed !== undefined && got.subjectFailed !== exp.subjectFailed)
           ) {
             return {
               status: "invalid",
@@ -768,21 +930,7 @@ export function assessActiveSessionRestore(s, context = {}) {
         detachReason: null,
         missingIds: [],
         revisionMismatches: [],
-        rebuiltMockSummary: {
-          total: regraded.total,
-          correctCount: regraded.correctCount,
-          wrongCount: regraded.wrongCount,
-          unansweredCount: regraded.unansweredCount,
-          accuracy: regraded.accuracy,
-          score: regraded.score,
-          maxPoints: regraded.maxPoints,
-          normalizedScore: regraded.normalizedScore,
-          grade: regraded.grade,
-          gradeLabel: regraded.gradeLabel,
-          passed: regraded.passed,
-          partBreakdown: regraded.partBreakdown,
-          weakParts: regraded.weakParts,
-        },
+        rebuiltMockSummary: buildMockSummaryFromGraded(regraded),
       };
     }
   }

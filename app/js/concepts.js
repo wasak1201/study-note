@@ -513,6 +513,35 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
       (visual.kind === "gas" && Boolean(visual.diagramSvg)) || mediaList.length > 0;
     const hasMemoryTip = memoryTips.length > 0;
 
+    // CA1 / enriched textbook fields (v1.6.2)
+    const revision2027Tag = String(sc?.revision_2027_tag || "").trim();
+    const exam1LineNote = String(sc?.exam_1line_note || "").trim();
+    const coverageTopics = Array.isArray(sc?.coverage_topics)
+      ? sc.coverage_topics.map((t) => String(t || "").trim()).filter(Boolean)
+      : [];
+    const syntaxAndShortcuts = Array.isArray(sc?.syntax_and_shortcuts)
+      ? sc.syntax_and_shortcuts
+          .filter((x) => x && typeof x === "object" && (x.label || x.code))
+          .map((x) => ({
+            label: String(x.label || "").trim(),
+            code: String(x.code || "").trim(),
+          }))
+      : [];
+    const practicalUiFlow = String(sc?.practical_ui_flow || "").trim();
+    const trapPatterns = Array.isArray(sc?.trap_patterns)
+      ? sc.trap_patterns
+          .filter((x) => x && typeof x === "object" && (x.correct_rule || x.wrong_twist))
+          .map((x) => ({
+            correctRule: String(x.correct_rule || "").trim(),
+            wrongTwist: String(x.wrong_twist || "").trim(),
+          }))
+      : [];
+    const cbtNewTypePoints = Array.isArray(sc?.cbt_new_type_points)
+      ? sc.cbt_new_type_points.map((t) => String(t || "").trim()).filter(Boolean)
+      : [];
+    const hasSyntaxOrUi = syntaxAndShortcuts.length > 0 || Boolean(practicalUiFlow);
+    const hasTrapOrCbt = trapPatterns.length > 0 || cbtNewTypePoints.length > 0;
+
     concepts.push({
       conceptId,
       examId,
@@ -534,6 +563,13 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
       examPoint: sc?.exam_point || primary?.learning_objective || "",
       pitfalls: pitfalls.join("\n"),
       memoryTip: memoryTips.join(" / "),
+      revision2027Tag,
+      exam1LineNote,
+      coverageTopics,
+      syntaxAndShortcuts,
+      practicalUiFlow,
+      trapPatterns,
+      cbtNewTypePoints,
       comparisonTable,
       media: mediaList,
       _pack_id: sc?._pack_id || primary?._pack_id || "",
@@ -549,6 +585,8 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
       hasKoreanDiff,
       hasDiagram,
       hasMemoryTip,
+      hasSyntaxOrUi,
+      hasTrapOrCbt,
     });
   }
 
@@ -604,6 +642,16 @@ export function getExamConceptCollections(examId) {
       ["favorite", "즐겨찾기"],
     ];
   }
+  if (examId === "ca1-written") {
+    return [
+      ["all", "전체"],
+      ["syntax", "단축키 · 구문"],
+      ["table", "비교표"],
+      ["trap", "함정 · CBT"],
+      ["memory", "암기 팁"],
+      ["favorite", "즐겨찾기"],
+    ];
+  }
   return [
     ["all", "전체"],
     ["memory", "암기 팁"],
@@ -635,10 +683,14 @@ export function filterConcepts(concepts, options = {}) {
     if (collection === "korean_diff" && !c.hasKoreanDiff) return false;
     if (collection === "formula" && !c.hasFormulaOrUnit) return false;
     if (collection === "diagram" && !c.hasDiagram) return false;
+    if (collection === "syntax" && !c.hasSyntaxOrUi) return false;
+    if (collection === "trap" && !c.hasTrapOrCbt) return false;
     if (collection === "memory" && !c.hasMemoryTip) return false;
     if (collection === "favorite" && !note.favorite) return false;
 
     if (qNorm) {
+      const syntaxText = (c.syntaxAndShortcuts || []).map((s) => `${s.label} ${s.code}`).join(" ");
+      const trapText = (c.trapPatterns || []).map((t) => `${t.correctRule} ${t.wrongTwist}`).join(" ");
       const haystack = [
         c.conceptId,
         c.title,
@@ -647,6 +699,13 @@ export function filterConcepts(concepts, options = {}) {
         c.detail,
         c.pitfalls,
         c.memoryTip,
+        c.revision2027Tag,
+        c.exam1LineNote,
+        (c.coverageTopics || []).join(" "),
+        syntaxText,
+        c.practicalUiFlow,
+        trapText,
+        (c.cbtNewTypePoints || []).join(" "),
         EXAM_SHORT_LABELS[c.examId] || "",
         note.memo || "",
       ]
@@ -1086,4 +1145,129 @@ export function renderConceptVisualHtml(concept, options = {}) {
   }
 
   return "";
+}
+
+/**
+ * Renders enriched CA1 / certification-specific metadata & study cards (v1.6.2):
+ * 1) Header meta: `revision_2027_tag` badge, `coverage_topics` chips, `exam_1line_note` summary
+ * 2) Practice tools: `syntax_and_shortcuts` key-code cards, `practical_ui_flow` menu workflow
+ * 3) Exam traps & CBT: `trap_patterns` contrast cards, `cbt_new_type_points` checklist
+ * Returns empty string for certs that do not populate these fields (zero impact on KH-Advanced).
+ */
+export function renderCa1HeaderMetaHtml(concept) {
+  if (!concept || typeof concept !== "object") return "";
+  const revTag = String(concept.revision2027Tag || "").trim();
+  const topics = Array.isArray(concept.coverageTopics) ? concept.coverageTopics : [];
+  const oneLine = String(concept.exam1LineNote || "").trim();
+
+  if (!revTag && topics.length === 0 && !oneLine) return "";
+
+  const revBadgeHtml = revTag
+    ? `<span class="ca1-rev-badge">${escapeHtml(revTag)}</span>`
+    : "";
+  const topicsHtml =
+    topics.length > 0
+      ? `<div class="ca1-topic-chips">${topics
+          .map((t) => `<span class="ca1-topic-chip">${escapeHtml(t)}</span>`)
+          .join("")}</div>`
+      : "";
+  const oneLineHtml = oneLine
+    ? `<div class="ca1-oneline-box"><strong>시험장 1줄 요약</strong><span>${renderConceptInlineHtml(oneLine)}</span></div>`
+    : "";
+
+  return `
+    <div class="ca1-meta-wrap">
+      ${revBadgeHtml || topicsHtml ? `<div class="ca1-meta-top">${revBadgeHtml}${topicsHtml}</div>` : ""}
+      ${oneLineHtml}
+    </div>
+  `;
+}
+
+export function renderCa1PracticeToolsHtml(concept) {
+  if (!concept || typeof concept !== "object") return "";
+  const syntaxList = Array.isArray(concept.syntaxAndShortcuts) ? concept.syntaxAndShortcuts : [];
+  const uiFlow = String(concept.practicalUiFlow || "").trim();
+  if (syntaxList.length === 0 && !uiFlow) return "";
+
+  const syntaxHtml =
+    syntaxList.length > 0
+      ? `
+        <div class="visual-panel ca1-syntax-panel">
+          <div class="visual-panel-title">▸ 핵심 단축키 · 구문 · 함수</div>
+          <div class="ca1-syntax-list">
+            ${syntaxList
+              .map(
+                (item) => `
+                  <div class="ca1-syntax-item">
+                    ${item.label ? `<div class="ca1-syntax-label">${escapeHtml(item.label)}</div>` : ""}
+                    ${item.code ? `<code class="ca1-syntax-code">${escapeHtml(item.code)}</code>` : ""}
+                  </div>
+                `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+  const uiFlowHtml = uiFlow
+    ? `
+      <div class="visual-panel ca1-uiflow-panel">
+        <div class="visual-panel-title">▸ 실무 메뉴 · UI 조작 흐름</div>
+        <div class="ca1-uiflow-body">${renderConceptInlineHtml(uiFlow)}</div>
+      </div>
+    `
+    : "";
+
+  return `${syntaxHtml}${uiFlowHtml}`;
+}
+
+export function renderCa1TrapAndCbtHtml(concept) {
+  if (!concept || typeof concept !== "object") return "";
+  const traps = Array.isArray(concept.trapPatterns) ? concept.trapPatterns : [];
+  const cbtPoints = Array.isArray(concept.cbtNewTypePoints) ? concept.cbtNewTypePoints : [];
+  if (traps.length === 0 && cbtPoints.length === 0) return "";
+
+  const trapsHtml =
+    traps.length > 0
+      ? `
+        <div class="ca1-trap-box">
+          <div class="ca1-subhead">오답 함정 대비 패턴 (${traps.length})</div>
+          <div class="ca1-trap-list">
+            ${traps
+              .map(
+                (t) => `
+                  <div class="ca1-trap-card">
+                    ${
+                      t.correctRule
+                        ? `<div class="ca1-trap-row ok"><span class="ca1-trap-pill ok">정설</span><span>${renderConceptInlineHtml(t.correctRule)}</span></div>`
+                        : ""
+                    }
+                    ${
+                      t.wrongTwist
+                        ? `<div class="ca1-trap-row ng"><span class="ca1-trap-pill ng">함정</span><span>${renderConceptInlineHtml(t.wrongTwist)}</span></div>`
+                        : ""
+                    }
+                  </div>
+                `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+  const cbtHtml =
+    cbtPoints.length > 0
+      ? `
+        <div class="ca1-cbt-box">
+          <div class="ca1-subhead">상설 CBT 실전 출제 포인트</div>
+          <ul class="ca1-cbt-list">
+            ${cbtPoints.map((pt) => `<li>${renderConceptInlineHtml(pt)}</li>`).join("")}
+          </ul>
+        </div>
+      `
+      : "";
+
+  return `${trapsHtml}${cbtHtml}`;
 }

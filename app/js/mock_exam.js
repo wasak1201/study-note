@@ -1,4 +1,6 @@
 import {
+  CA1_CANONICAL_PARTS,
+  CA1_MOCK_EXAM_CONFIG,
   KH_CANONICAL_PARTS,
   KH_MOCK_EXAM_CONFIG,
   getCanonicalPartMeta,
@@ -30,6 +32,26 @@ export function isValidFiveChoiceMcq(q) {
     ids.add(c.id);
   }
   if (ids.size !== 5) return false;
+  return ids.has(q.answer?.correct_choice_id);
+}
+
+/**
+ * Validates that a question is a genuine 4-choice MCQ with 4 distinct non-empty choices
+ * and a valid correct_choice_id matching one of the choices (for CA1 Written 60Q Mock Exam).
+ */
+export function isValidFourChoiceMcq(q) {
+  if (!q || typeof q !== "object" || !q.id) return false;
+  if (q.question_type !== "mcq") return false;
+  const choices = Array.isArray(q.choices) ? q.choices : [];
+  if (choices.length !== 4) return false;
+  const ids = new Set();
+  for (const c of choices) {
+    if (!c || typeof c.id !== "string" || !c.id.trim() || typeof c.text !== "string" || !c.text.trim()) {
+      return false;
+    }
+    ids.add(c.id);
+  }
+  if (ids.size !== 4) return false;
   return ids.has(q.answer?.correct_choice_id);
 }
 
@@ -90,6 +112,37 @@ export function validateMockPointMap(questionIds, pointMap, examId = "kh-advance
       };
     }
     return { ok: true, totalPoints, breakdown };
+  }
+
+  if (examId === "ca1-written") {
+    if (questionIds.length !== CA1_MOCK_EXAM_CONFIG.totalQuestions) {
+      return {
+        ok: false,
+        code: "INVALID_MOCK_COUNT",
+        reason: `컴활 1급 필기 모의고사는 정확히 ${CA1_MOCK_EXAM_CONFIG.totalQuestions}문항이어야 합니다 (현재 ${questionIds.length}문항).`,
+      };
+    }
+    let totalPoints = 0;
+    const reqPt = CA1_MOCK_EXAM_CONFIG.pointsPerQuestion;
+    for (const qid of questionIds) {
+      const pt = pointMap[qid];
+      if (!Number.isInteger(pt) || pt !== reqPt) {
+        return {
+          ok: false,
+          code: "INVALID_POINTS",
+          reason: `컴활 1급 필기 문항(${qid})의 배점(${pt})은 ${reqPt}점이어야 합니다.`,
+        };
+      }
+      totalPoints += pt;
+    }
+    if (totalPoints !== CA1_MOCK_EXAM_CONFIG.totalPoints) {
+      return {
+        ok: false,
+        code: "INVALID_POINT_DISTRIBUTION",
+        reason: `컴활 1급 필기 총 배점은 ${CA1_MOCK_EXAM_CONFIG.totalPoints}점(60문항×${reqPt}점)이어야 합니다 (현재 ${totalPoints}점).`,
+      };
+    }
+    return { ok: true, totalPoints, breakdown: { [reqPt]: questionIds.length } };
   }
 
   let totalPoints = 0;
@@ -754,14 +807,159 @@ export function evaluateKhGrade(score) {
 }
 
 /**
+ * Evaluates CA1 Written (컴퓨터활용능력 1급 필기) official pass/fail rule (대한상공회의소):
+ * - 3 subjects × 20 questions × 5 pts = 100 pts per subject (300 pts total)
+ * - Subject fail (과락): any subject < 40 pts
+ * - Overall pass: ALL 3 subjects >= 40 pts AND 3-subject average >= 60 pts (total >= 180 pts)
+ */
+export function evaluateCa1Result(subjectRows = []) {
+  const byUnit = new Map(
+    (subjectRows || [])
+      .filter((r) => r && typeof r === "object" && typeof r.unit_id === "string")
+      .map((r) => [r.unit_id, r])
+  );
+  const failedSubjects = [];
+  let totalEarned = 0;
+
+  for (const part of CA1_CANONICAL_PARTS) {
+    const row = byUnit.get(part.unit_id);
+    const pts = Number(row?.earnedPoints ?? 0);
+    totalEarned += pts;
+    if (pts < CA1_MOCK_EXAM_CONFIG.subjectPassMin) {
+      failedSubjects.push({
+        unit_id: part.unit_id,
+        title: part.title,
+        shortTitle: part.short_title,
+        earnedPoints: pts,
+      });
+    }
+  }
+
+  const averageScore = Math.round((totalEarned / CA1_MOCK_EXAM_CONFIG.subjectCount) * 10) / 10;
+  const minTotalForPass = CA1_MOCK_EXAM_CONFIG.averagePassMin * CA1_MOCK_EXAM_CONFIG.subjectCount; // 180
+  const hasSubjectFail = failedSubjects.length > 0;
+  const passed = !hasSubjectFail && totalEarned >= minTotalForPass;
+
+  if (passed) {
+    return {
+      passed: true,
+      hasSubjectFail: false,
+      failedSubjects: [],
+      averageScore,
+      totalEarned,
+      grade: "합격",
+      label: `합격 (평균 ${averageScore}점 · 전 과목 40점 이상)`,
+    };
+  }
+  if (hasSubjectFail) {
+    const names = failedSubjects.map((f) => `${f.shortTitle} ${f.earnedPoints}점`).join(", ");
+    return {
+      passed: false,
+      hasSubjectFail: true,
+      failedSubjects,
+      averageScore,
+      totalEarned,
+      grade: "불합격 (과락)",
+      label: `불합격 — 과목 과락 (40점 미만: ${names})`,
+    };
+  }
+  return {
+    passed: false,
+    hasSubjectFail: false,
+    failedSubjects: [],
+    averageScore,
+    totalEarned,
+    grade: "불합격",
+    label: `불합격 — 평균 60점 미만 (평균 ${averageScore}점)`,
+  };
+}
+
+/**
+ * Validates that a CA1 Written 60-question mock exam has strictly 20 questions
+ * in each of the 3 canonical subjects (ca1_computer, ca1_spreadsheet, ca1_database)
+ * with no extraneous subjects (Codex v1.6.2 D04).
+ */
+export function validateCa1SubjectDistribution(questions) {
+  if (!Array.isArray(questions) || questions.length !== CA1_MOCK_EXAM_CONFIG.totalQuestions) {
+    return {
+      ok: false,
+      code: "INVALID_MOCK_COUNT",
+      reason: `컴활 1급 필기 모의고사는 정확히 ${CA1_MOCK_EXAM_CONFIG.totalQuestions}문항이어야 합니다 (현재 ${Array.isArray(questions) ? questions.length : 0}문항).`,
+    };
+  }
+  const allowedIds = new Set(CA1_CANONICAL_PARTS.map((p) => p.unit_id));
+  const counts = Object.fromEntries(CA1_CANONICAL_PARTS.map((p) => [p.unit_id, 0]));
+  for (const q of questions) {
+    const uid = q?.unit_id;
+    if (!allowedIds.has(uid)) {
+      return {
+        ok: false,
+        code: "INVALID_SUBJECT_DISTRIBUTION",
+        reason: `컴활 1급 필기 모의고사에 허용되지 않은 과목(${uid || "미지정"}) 문항이 포함되어 있습니다.`,
+      };
+    }
+    counts[uid]++;
+  }
+  const mismatches = CA1_CANONICAL_PARTS.filter((p) => counts[p.unit_id] !== p.mock_quota).map(
+    (p) => `${p.short_title} ${counts[p.unit_id]}/${p.mock_quota}`
+  );
+  if (mismatches.length > 0) {
+    return {
+      ok: false,
+      code: "INVALID_SUBJECT_DISTRIBUTION",
+      reason: `컴활 1급 필기 모의고사는 3개 과목 각 ${CA1_MOCK_EXAM_CONFIG.perSubjectCount}문항이어야 합니다 (불일치: ${mismatches.join(", ")}).`,
+    };
+  }
+  return { ok: true, counts };
+}
+
+/**
+ * Shared authoritative mock_summary builder used by BOTH submission persistence (`db.js`)
+ * and backup restore re-grading (`backup.js`) so CA1 average/subject-fail fields can never drift (Codex v1.6.2 D01/D02).
+ */
+export function buildMockSummaryFromGraded(graded) {
+  return {
+    total: graded.total,
+    correctCount: graded.correctCount,
+    wrongCount: graded.wrongCount,
+    unansweredCount: graded.unansweredCount,
+    accuracy: graded.accuracy,
+    score: graded.score,
+    maxPoints: graded.maxPoints,
+    averageScore: graded.averageScore ?? null,
+    hasSubjectFail: Boolean(graded.hasSubjectFail),
+    failedSubjects: Array.isArray(graded.failedSubjects) ? graded.failedSubjects : [],
+    normalizedScore: graded.normalizedScore,
+    grade: graded.grade,
+    gradeLabel: graded.gradeLabel,
+    passed: graded.passed,
+    partBreakdown: graded.partBreakdown,
+    weakParts: graded.weakParts,
+  };
+}
+
+/**
  * Assigns 1 / 2 / 3 points to 50 drawn questions so the sum is ALWAYS exactly 100 points:
  * - Standard 50-question set (estimated model): 3점 × 10 (30점) + 2점 × 30 (60점) + 1점 × 10 (10점) = 100점.
  *   (Mathematical invariant for 50 questions summing to 100 pts with 1/2/3 pts: count(3pt) === count(1pt).)
+ * - CA1 Written 60-question set: uniform 5 pts/question × 60 = 300 pts (100 pts per subject).
  */
-export function assignMockQuestionPoints(questions, rng = Math.random) {
+export function assignMockQuestionPoints(questions, rng = Math.random, examId = "kh-advanced") {
   const total = questions.length;
   const pointMap = {};
   if (total === 0) return { pointMap, totalPoints: 0, breakdown: { 1: 0, 2: 0, 3: 0 } };
+
+  if (examId === "ca1-written" && total === CA1_MOCK_EXAM_CONFIG.totalQuestions) {
+    const pt = CA1_MOCK_EXAM_CONFIG.pointsPerQuestion;
+    for (const q of questions) {
+      pointMap[q.id] = pt;
+    }
+    return {
+      pointMap,
+      totalPoints: CA1_MOCK_EXAM_CONFIG.totalPoints,
+      breakdown: { [pt]: total },
+    };
+  }
 
   if (total === KH_MOCK_EXAM_CONFIG.totalQuestions) {
     const ranked = questions.map((q) => ({
@@ -816,19 +1014,23 @@ export function assignMockQuestionPoints(questions, rng = Math.random) {
 export function buildRealisticMockExam(eligibleQuestions, options = {}) {
   const {
     examId = "kh-advanced",
-    targetCount = KH_MOCK_EXAM_CONFIG.totalQuestions,
+    targetCount = examId === "ca1-written"
+      ? CA1_MOCK_EXAM_CONFIG.totalQuestions
+      : KH_MOCK_EXAM_CONFIG.totalQuestions,
     rng = Math.random,
   } = options;
 
   const isKhStrict = examId === "kh-advanced" && targetCount === KH_MOCK_EXAM_CONFIG.totalQuestions;
+  const isCa1Strict = examId === "ca1-written" && targetCount === CA1_MOCK_EXAM_CONFIG.totalQuestions;
 
-  // Deduplicate input pool by question ID and enforce valid 5-choice MCQ for kh-advanced
+  // Deduplicate input pool by question ID and enforce valid MCQ choice count per certification
   const seenPoolIds = new Set();
   const pool = [];
   for (const q of eligibleQuestions || []) {
     if (!q || !q.id || seenPoolIds.has(q.id)) continue;
     if (examId && q.exam_id !== examId) continue;
     if (isKhStrict && !isValidFiveChoiceMcq(q)) continue;
+    if (isCa1Strict && !isValidFourChoiceMcq(q)) continue;
     seenPoolIds.add(q.id);
     pool.push(q);
   }
@@ -987,6 +1189,46 @@ export function buildRealisticMockExam(eligibleQuestions, options = {}) {
     }
     picked.length = 0;
     picked.push(...ordered);
+  } else if (isCa1Strict) {
+    // Strict 3-subject × 20-question CA1 Written blueprint (no cross-subject borrowing so 과락 rule stays exact)
+    const byUnit = new Map();
+    for (const q of pool) {
+      if (!byUnit.has(q.unit_id)) byUnit.set(q.unit_id, []);
+      byUnit.get(q.unit_id).push(q);
+    }
+
+    const missingSubjects = [];
+    for (const part of CA1_CANONICAL_PARTS) {
+      const cnt = (byUnit.get(part.unit_id) || []).length;
+      if (cnt < part.mock_quota) {
+        missingSubjects.push(`${part.short_title} ${cnt}/${part.mock_quota}문항`);
+      }
+    }
+    if (missingSubjects.length > 0) {
+      return {
+        ok: false,
+        code: "INSUFFICIENT_SUBJECT_QUESTIONS",
+        reason: `컴활 1급 필기 실전 모의고사는 3개 과목 각 20문항(유효 4지선다) 이상이 필요합니다 (부족: ${missingSubjects.join(", ")}).`,
+        required: CA1_MOCK_EXAM_CONFIG.totalQuestions,
+        available: pool.length,
+        questions: [],
+        questionIds: [],
+        pointMap: {},
+        totalPoints: 0,
+        pointBreakdown: { 5: 0 },
+        partCounts: {},
+        shortfalls: [],
+        supplements: [],
+        isFullFifty: false,
+        isFullCa1Sixty: false,
+      };
+    }
+
+    for (const part of CA1_CANONICAL_PARTS) {
+      const bucket = byUnit.get(part.unit_id) || [];
+      const takenItems = pickFromBucket(bucket, part.mock_quota);
+      partCounts[part.unit_id] = takenItems.length;
+    }
   } else {
     pickFromBucket(pool, Math.min(targetCount, pool.length));
     for (const q of picked) {
@@ -994,7 +1236,7 @@ export function buildRealisticMockExam(eligibleQuestions, options = {}) {
     }
   }
 
-  const { pointMap, totalPoints, breakdown } = assignMockQuestionPoints(picked, rng);
+  const { pointMap, totalPoints, breakdown } = assignMockQuestionPoints(picked, rng, examId);
 
   return {
     ok: true,
@@ -1010,7 +1252,11 @@ export function buildRealisticMockExam(eligibleQuestions, options = {}) {
     partCounts,
     shortfalls,
     supplements,
-    isFullFifty: picked.length === KH_MOCK_EXAM_CONFIG.totalQuestions && totalPoints === 100,
+    isFullFifty: examId === "kh-advanced" && picked.length === KH_MOCK_EXAM_CONFIG.totalQuestions && totalPoints === 100,
+    isFullCa1Sixty:
+      examId === "ca1-written" &&
+      picked.length === CA1_MOCK_EXAM_CONFIG.totalQuestions &&
+      totalPoints === CA1_MOCK_EXAM_CONFIG.totalPoints,
   };
 }
 
@@ -1028,7 +1274,11 @@ export function gradeRealisticMockExam(questions, pointMap = {}, mockAnswers = {
   let maxPoints = 0;
 
   const hasExplicitPoints = pointMap && typeof pointMap === "object" && Object.keys(pointMap).length > 0;
-  if (examId === "kh-advanced" && questions.length === KH_MOCK_EXAM_CONFIG.totalQuestions && hasExplicitPoints) {
+  if (
+    ((examId === "kh-advanced" && questions.length === KH_MOCK_EXAM_CONFIG.totalQuestions) ||
+      (examId === "ca1-written" && questions.length === CA1_MOCK_EXAM_CONFIG.totalQuestions)) &&
+    hasExplicitPoints
+  ) {
     const ptCheck = validateMockPointMap(
       questions.map((q) => q.id),
       pointMap,
@@ -1036,6 +1286,12 @@ export function gradeRealisticMockExam(questions, pointMap = {}, mockAnswers = {
     );
     if (!ptCheck.ok) {
       throw Object.assign(new Error(ptCheck.reason), { code: ptCheck.code });
+    }
+  }
+  if (examId === "ca1-written" && questions.length === CA1_MOCK_EXAM_CONFIG.totalQuestions) {
+    const subjCheck = validateCa1SubjectDistribution(questions);
+    if (!subjCheck.ok) {
+      throw Object.assign(new Error(subjCheck.reason), { code: subjCheck.code });
     }
   }
 
@@ -1133,15 +1389,32 @@ export function gradeRealisticMockExam(questions, pointMap = {}, mockAnswers = {
     examId === "kh-advanced" && total === KH_MOCK_EXAM_CONFIG.totalQuestions && maxPoints === 100;
   const gradeInfo = isOfficialKhFifty ? evaluateKhGrade(earnedPoints) : null;
 
-  const partBreakdown = Array.from(partBreakdownMap.values())
+  const rawPartBreakdown = Array.from(partBreakdownMap.values())
     .sort((a, b) => a.order - b.order)
     .map((row) => ({
       ...row,
       accuracy: row.total > 0 ? Math.round((row.correct / row.total) * 1000) / 10 : 0,
     }));
 
+  const isOfficialCa1Sixty =
+    examId === "ca1-written" &&
+    total === CA1_MOCK_EXAM_CONFIG.totalQuestions &&
+    maxPoints === CA1_MOCK_EXAM_CONFIG.totalPoints &&
+    CA1_CANONICAL_PARTS.every((p) => {
+      const r = partBreakdownMap.get(p.unit_id);
+      return r && r.total === p.mock_quota && r.maxPoints === CA1_MOCK_EXAM_CONFIG.subjectMaxPoints;
+    });
+  const ca1Info = isOfficialCa1Sixty ? evaluateCa1Result(rawPartBreakdown) : null;
+
+  const partBreakdown = rawPartBreakdown.map((row) => ({
+    ...row,
+    ...(isOfficialCa1Sixty
+      ? { subjectFailed: row.earnedPoints < CA1_MOCK_EXAM_CONFIG.subjectPassMin }
+      : {}),
+  }));
+
   const weakParts = partBreakdown
-    .filter((row) => row.accuracy < 70 && row.wrong > 0)
+    .filter((row) => (isOfficialCa1Sixty && row.subjectFailed) || (row.accuracy < 70 && row.wrong > 0))
     .sort((a, b) => a.accuracy - b.accuracy || b.wrong - a.wrong);
 
   return {
@@ -1152,14 +1425,21 @@ export function gradeRealisticMockExam(questions, pointMap = {}, mockAnswers = {
     accuracy,
     score: earnedPoints,
     maxPoints,
-    normalizedScore: isOfficialKhFifty ? earnedPoints : null,
-    grade: gradeInfo?.grade || null,
+    averageScore: ca1Info ? ca1Info.averageScore : null,
+    hasSubjectFail: ca1Info ? ca1Info.hasSubjectFail : false,
+    failedSubjects: ca1Info ? ca1Info.failedSubjects : [],
+    normalizedScore: isOfficialKhFifty ? earnedPoints : ca1Info ? ca1Info.averageScore : null,
+    grade: gradeInfo?.grade || ca1Info?.grade || null,
     gradeLabel: isOfficialKhFifty
       ? gradeInfo.label
+      : isOfficialCa1Sixty
+      ? ca1Info.label
       : examId === "kh-advanced"
       ? "등급 산출 불가 (50문항·100점 미충족)"
+      : examId === "ca1-written"
+      ? "합격 판정 불가 (3과목×20문항·300점 미충족)"
       : null,
-    passed: gradeInfo?.passed ?? null,
+    passed: gradeInfo?.passed ?? ca1Info?.passed ?? null,
     partBreakdown,
     weakParts,
     results,

@@ -1,4 +1,4 @@
-export const APP_VERSION = "1.6.1";
+export const APP_VERSION = "1.6.2";
 export const DB_NAME = "studynote_db_v1";
 export const DB_VERSION = 2;
 export const BACKUP_FORMAT_VERSION = "1.0.0";
@@ -34,6 +34,14 @@ export const CERT_DEFAULTS = {
     short_name: "가스기사 실기",
     icon: "gauge",
     accent_color: "#8C5532",
+    study_type: "formula_spec",
+  },
+  "ca1-written": {
+    cert_id: "ca1-written",
+    name: "컴퓨터활용능력 1급 필기",
+    short_name: "컴활 1급 필기",
+    icon: "cpu",
+    accent_color: "#2D5A7B",
     study_type: "formula_spec",
   },
 };
@@ -148,11 +156,58 @@ export const KH_CANONICAL_PARTS = [
 export const KH_CANONICAL_PART_MAP = new Map(KH_CANONICAL_PARTS.map((p) => [p.unit_id, p]));
 
 /**
+ * Canonical 3-Subject classification for Computer Literacy Level 1 Written (ca1-written).
+ * Official KCCI blueprint: 3 subjects × 20 questions = 60 questions, 5 pts each (100 pts/subject).
+ */
+export const CA1_CANONICAL_PARTS = [
+  {
+    unit_id: "ca1_computer",
+    part_code: "P01",
+    order: 1,
+    title: "1과목. 컴퓨터 일반",
+    short_title: "1과목 · 컴퓨터 일반",
+    chapter_range: "ch01~ch09",
+    mock_quota: 20,
+  },
+  {
+    unit_id: "ca1_spreadsheet",
+    part_code: "P02",
+    order: 2,
+    title: "2과목. 스프레드시트 일반",
+    short_title: "2과목 · 스프레드시트",
+    chapter_range: "ch10~ch18",
+    mock_quota: 20,
+  },
+  {
+    unit_id: "ca1_database",
+    part_code: "P03",
+    order: 3,
+    title: "3과목. 데이터베이스 일반",
+    short_title: "3과목 · 데이터베이스",
+    chapter_range: "ch19~ch27",
+    mock_quota: 20,
+  },
+];
+
+export const CA1_CANONICAL_PART_MAP = new Map(CA1_CANONICAL_PARTS.map((p) => [p.unit_id, p]));
+
+/**
  * Resolves canonical part metadata by official unit_id (never relying on arbitrary pack load order).
  */
 export function getCanonicalPartMeta(examId, unitId, fallbackTitle = "", fallbackOrder = 99) {
   if (examId === "kh-advanced" && unitId && KH_CANONICAL_PART_MAP.has(unitId)) {
     const p = KH_CANONICAL_PART_MAP.get(unitId);
+    return {
+      unit_id: p.unit_id,
+      partKey: p.unit_id,
+      partCode: p.part_code,
+      title: p.title,
+      shortTitle: p.short_title,
+      order: p.order,
+    };
+  }
+  if (examId === "ca1-written" && unitId && CA1_CANONICAL_PART_MAP.has(unitId)) {
+    const p = CA1_CANONICAL_PART_MAP.get(unitId);
     return {
       unit_id: p.unit_id,
       partKey: p.unit_id,
@@ -246,6 +301,17 @@ export const KH_MOCK_EXAM_CONFIG = {
   ],
 };
 
+export const CA1_MOCK_EXAM_CONFIG = {
+  totalQuestions: 60,
+  subjectCount: 3,
+  perSubjectCount: 20,
+  pointsPerQuestion: 5,
+  subjectMaxPoints: 100,
+  totalPoints: 300,
+  subjectPassMin: 40, // 과목당 40점 미만 과락
+  averagePassMin: 60, // 전 과목 평균 60점 이상 합격 (300점 중 180점 이상)
+};
+
 export const PACK_TYPE_LABELS = {
   full: "전체 통합본 팩",
   questions: "문제 팩",
@@ -258,28 +324,32 @@ export const MASTERY_LABELS = {
   unknown: "모름",
 };
 
-export const EXAM_ORDER = ["kh-advanced", "kbs-korean", "gas-practical"];
+export const EXAM_ORDER = ["kh-advanced", "ca1-written", "kbs-korean", "gas-practical"];
 
 export const EXAM_LABELS = {
   "kh-advanced": "한국사능력검정시험 심화",
+  "ca1-written": "컴퓨터활용능력 1급 필기",
   "kbs-korean": "KBS한국어능력시험",
   "gas-practical": "가스기사 실기",
 };
 
 export const EXAM_SHORT_LABELS = {
   "kh-advanced": "한국사 심화",
+  "ca1-written": "컴활 1급 필기",
   "kbs-korean": "KBS한국어",
   "gas-practical": "가스기사 실기",
 };
 
 export const EXAM_SUBTITLES = {
   "kh-advanced": "5지선다 · 사료·시대·비교",
+  "ca1-written": "4지선다 · 컴퓨터·엑셀·액세스",
   "kbs-korean": "5지선다 · 어휘·어법·독해",
   "gas-practical": "복합형 · 단답·서술·계산",
 };
 
 export const EXAM_TIMED_DEFAULTS = {
   "kh-advanced": { fullCount: 50, fullMinutes: 80 },
+  "ca1-written": { fullCount: 60, fullMinutes: 60 },
   "kbs-korean": { fullCount: 100, fullMinutes: 120 },
   "gas-practical": { fullCount: 15, fullMinutes: 90 },
 };

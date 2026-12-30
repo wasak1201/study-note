@@ -19,12 +19,15 @@ import {
 import { evaluateQuestionEligibility, isPersonalStandardZipPack } from "./guard.js";
 import { assessActiveSessionRestore, validateBackupStructureSync } from "./backup.js";
 import {
+  buildMockSummaryFromGraded,
   evaluateMockSessionTxState,
   evaluateSessionMutationTxState,
   evaluateSessionStartTxState,
   gradeRealisticMockExam,
   isValidAnswerTokenForQuestion,
   isValidFiveChoiceMcq,
+  isValidFourChoiceMcq,
+  validateCa1SubjectDistribution,
   validateMockPointMap,
 } from "./mock_exam.js";
 import { normalizeAndValidateImportManifest } from "./pack_parser.js";
@@ -1626,6 +1629,17 @@ export async function recordMockSubmissionBulkAtomic({
         };
       }
 
+      if (examId === "ca1-written" && !isValidFourChoiceMcq(question)) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "INVALID_FOUR_CHOICE_MCQ",
+          reason: `${idx + 1}번 문항(${qid})이 유효한 4지선다 객관식이 아니어서 채점을 중단했습니다.`,
+          failedIndex: idx,
+          failedQuestionId: qid,
+        };
+      }
+
       if (Number(question.revision || 1) !== Number(expectedRev)) {
         safeAbort(tx);
         return {
@@ -1684,6 +1698,27 @@ export async function recordMockSubmissionBulkAtomic({
 
       loadedQuestions.push(question);
       existingProgMap.set(qid, existingProgress || null);
+    }
+
+    if (examId === "ca1-written") {
+      const subjCheck = validateCa1SubjectDistribution(loadedQuestions);
+      if (!subjCheck.ok) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: subjCheck.code,
+          reason: `${subjCheck.reason} 채점을 중단하고 답안을 보존했습니다.`,
+        };
+      }
+      const ptCheck = validateMockPointMap(questionIds, pointMap, "ca1-written");
+      if (!ptCheck.ok) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: ptCheck.code,
+          reason: `${ptCheck.reason} 채점을 중단하고 답안을 보존했습니다.`,
+        };
+      }
     }
 
     // Phase 2: Index-aligned authoritative grading & atomic writes
@@ -1785,21 +1820,7 @@ export async function recordMockSubmissionBulkAtomic({
       session_version: txState.nextVersion,
       mock_submitted: true,
       results: bulkResults,
-      mock_summary: {
-        total: graded.total,
-        correctCount: graded.correctCount,
-        wrongCount: graded.wrongCount,
-        unansweredCount: graded.unansweredCount,
-        accuracy: graded.accuracy,
-        score: graded.score,
-        maxPoints: graded.maxPoints,
-        normalizedScore: graded.normalizedScore,
-        grade: graded.grade,
-        gradeLabel: graded.gradeLabel,
-        passed: graded.passed,
-        partBreakdown: graded.partBreakdown,
-        weakParts: graded.weakParts,
-      },
+      mock_summary: buildMockSummaryFromGraded(graded),
     };
 
     setStore.put({

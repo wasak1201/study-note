@@ -5,6 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  CA1_CANONICAL_PARTS,
+  CA1_MOCK_EXAM_CONFIG,
   KH_CANONICAL_PARTS,
   compareSemver,
   getActivePackIdsForExam,
@@ -35,11 +37,13 @@ import {
   partitionQuestionsByGuard,
 } from "../app/js/engine.js";
 import {
+  buildMockSummaryFromGraded,
   buildRealisticMockExam,
   buildSpaHistoryEntry,
   createCrossTabSyncTracker,
   createQuizSyncController,
   createSummaryPrintController,
+  evaluateCa1Result,
   evaluateCrossTabQuizSync,
   evaluateKhGrade,
   evaluateMockSessionTxState,
@@ -50,10 +54,12 @@ import {
   gradeRealisticMockExam,
   isValidAnswerTokenForQuestion,
   isValidFiveChoiceMcq,
+  isValidFourChoiceMcq,
   normalizeSessionVersion,
   recoverQuizSaveFromTransientError,
   resolveQuizNextBoundaryAction,
   resolveQuizResumeTarget,
+  validateCa1SubjectDistribution,
   validateMockPointMap,
 } from "../app/js/mock_exam.js";
 import { validatePackTypeAndContents } from "../app/js/db.js";
@@ -75,6 +81,9 @@ import {
   filterConcepts,
   getExamConceptCollections,
   isPartExpanded,
+  renderCa1HeaderMetaHtml,
+  renderCa1PracticeToolsHtml,
+  renderCa1TrapAndCbtHtml,
   renderConceptDetailHtml,
   renderConceptInlineHtml,
   renderConceptVisualHtml,
@@ -3147,4 +3156,259 @@ test("31. v1.6.0 Regressions: SPA History Stack, Part 06 Chapter Split, PDF Prin
   assert.match(appSrc, /id="btn-app-check-update"/);
   assert.match(appSrc, /업데이트 확인 · 새로고침/);
   assert.match(appSrc, /window\.location\.reload\(\)/);
+});
+
+test("32. v1.6.2 Regressions: CA1 Enriched 7-Field Rendering, XSS Safety, 60-Question Mock Exam Subject-Fail & Backup Integrity", () => {
+  // 1. CA1 canonical parts & collection chips
+  assert.equal(CA1_CANONICAL_PARTS.length, 3);
+  assert.equal(CA1_MOCK_EXAM_CONFIG.totalQuestions, 60);
+  const ca1Cols = getExamConceptCollections("ca1-written").map(([k]) => k);
+  assert.deepEqual(ca1Cols, ["all", "syntax", "table", "trap", "memory", "favorite"]);
+
+  // 2. All 7 CA1 enriched fields render cleanly & escape XSS, while KH concepts return empty strings
+  const ca1Concept = {
+    conceptId: "CA1-P02-C12-S01",
+    examId: "ca1-written",
+    revision2027Tag: "2027 개정 <script>alert(1)</script>",
+    exam1LineNote: "참조 연산자 **공백=교집합**, 쉼표=합집합",
+    coverageTopics: ["참조 연산자", "연산자 우선순위"],
+    syntaxAndShortcuts: [{ label: "절대 참조 토글", code: "F4 (`$A$1`) <img onerror=1>" }],
+    practicalUiFlow: "[수식] → [수식 분석] → [수식 계산]",
+    trapPatterns: [{ correctRule: "단항 음수가 거듭제곱보다 우선", wrongTwist: "오답: -3^2 = -9" }],
+    cbtNewTypePoints: ["=-2^2 vs =0-2^2 비교 계산"],
+  };
+  const hMeta = renderCa1HeaderMetaHtml(ca1Concept);
+  const hTools = renderCa1PracticeToolsHtml(ca1Concept);
+  const hTrap = renderCa1TrapAndCbtHtml(ca1Concept);
+  assert.ok(hMeta.includes("ca1-rev-badge") && hMeta.includes("ca1-topic-chip") && hMeta.includes("시험장 1줄 요약"));
+  assert.ok(!hMeta.includes("<script>"));
+  assert.ok(hTools.includes("절대 참조 토글") && hTools.includes("실무 메뉴 · UI 조작 흐름"));
+  assert.ok(!hTools.includes("<img"));
+  assert.ok(hTrap.includes("오답 함정 대비 패턴") && hTrap.includes("상설 CBT 실전 출제 포인트"));
+
+  // Non-CA1 concepts without enriched fields produce empty HTML (zero impact on KH-Advanced)
+  assert.equal(renderCa1HeaderMetaHtml({ conceptId: "KH-P01-C01-S01" }), "");
+  assert.equal(renderCa1PracticeToolsHtml({ conceptId: "KH-P01-C01-S01" }), "");
+  assert.equal(renderCa1TrapAndCbtHtml({ conceptId: "KH-P01-C01-S01" }), "");
+
+  // 3. CA1 60-question mock exam builder: blocks when any subject < 20 valid 4-choice MCQs
+  const makeCa1Q = (idx, unitId) => ({
+    id: `CA-${String(idx).padStart(6, "0")}`,
+    revision: 1,
+    exam_id: "ca1-written",
+    unit_id: unitId,
+    question_type: "mcq",
+    status: "verified",
+    stem: `문항 ${idx}`,
+    choices: [
+      { id: "A", text: "선지 A" },
+      { id: "B", text: "선지 B" },
+      { id: "C", text: "선지 C" },
+      { id: "D", text: "선지 D" },
+    ],
+    answer: { grading_mode: "auto_mcq", correct_choice_id: "A" },
+  });
+
+  assert.equal(isValidFourChoiceMcq(makeCa1Q(1, "ca1_computer")), true);
+  assert.equal(isValidFiveChoiceMcq(makeCa1Q(1, "ca1_computer")), false);
+
+  const shortPool = [];
+  for (let i = 1; i <= 25; i++) shortPool.push(makeCa1Q(i, "ca1_computer"));
+  for (let i = 26; i <= 50; i++) shortPool.push(makeCa1Q(i, "ca1_spreadsheet"));
+  for (let i = 51; i <= 69; i++) shortPool.push(makeCa1Q(i, "ca1_database")); // only 19!
+  const blockedBuild = buildRealisticMockExam(shortPool, { examId: "ca1-written", targetCount: 60 });
+  assert.equal(blockedBuild.ok, false);
+  assert.equal(blockedBuild.code, "INSUFFICIENT_SUBJECT_QUESTIONS");
+
+  // Full pool (25 per subject = 75): builds exact 60Q (20 per subject, 5 pts each = 300 pts)
+  const fullPool = [...shortPool, makeCa1Q(70, "ca1_database"), makeCa1Q(71, "ca1_database")];
+  const built = buildRealisticMockExam(fullPool, { examId: "ca1-written", targetCount: 60, rng: () => 0.42 });
+  assert.equal(built.ok, true);
+  assert.equal(built.isFullCa1Sixty, true);
+  assert.equal(built.questions.length, 60);
+  assert.equal(built.totalPoints, 300);
+  assert.equal(built.partCounts.ca1_computer, 20);
+  assert.equal(built.partCounts.ca1_spreadsheet, 20);
+  assert.equal(built.partCounts.ca1_database, 20);
+  assert.equal(validateMockPointMap(built.questionIds, built.pointMap, "ca1-written").ok, true);
+
+  // Tampered point map rejected for CA1
+  const badPts = { ...built.pointMap, [built.questionIds[0]]: 10 };
+  assert.equal(validateMockPointMap(built.questionIds, badPts, "ca1-written").ok, false);
+
+  // 4. CA1 grading rules: PASS (avg >= 60 & all >= 40), SUBJECT FAIL (avg >= 60 but one < 40), AVG FAIL (all >= 40 but avg < 60)
+  // Case A: 12/20 (60), 12/20 (60), 12/20 (60) => avg 60, PASS
+  const ansPass = {};
+  for (let i = 0; i < 60; i++) ansPass[i] = (i % 20) < 12 ? "A" : "B";
+  const gPass = gradeRealisticMockExam(built.questions, built.pointMap, ansPass, "ca1-written");
+  assert.equal(gPass.passed, true);
+  assert.equal(gPass.grade, "합격");
+  assert.equal(gPass.averageScore, 60);
+  assert.equal(gPass.hasSubjectFail, false);
+
+  // Case B: 20/20 (100), 20/20 (100), 7/20 (35) => total 235, avg 78.3, SUBJECT FAIL (과락!)
+  const ansFailSubj = {};
+  for (let i = 0; i < 60; i++) {
+    if (i < 40) ansFailSubj[i] = "A";
+    else ansFailSubj[i] = (i - 40) < 7 ? "A" : "B";
+  }
+  const gFailSubj = gradeRealisticMockExam(built.questions, built.pointMap, ansFailSubj, "ca1-written");
+  assert.equal(gFailSubj.passed, false);
+  assert.equal(gFailSubj.grade, "불합격 (과락)");
+  assert.equal(gFailSubj.averageScore, 78.3);
+  assert.equal(gFailSubj.hasSubjectFail, true);
+  assert.equal(gFailSubj.failedSubjects.length, 1);
+  assert.equal(gFailSubj.failedSubjects[0].unit_id, "ca1_database");
+  assert.equal(gFailSubj.partBreakdown[2].subjectFailed, true);
+
+  // Case C: 11/20 (55), 11/20 (55), 12/20 (60) => total 170, avg 56.7, all >= 40, AVG FAIL
+  const ansFailAvg = {};
+  for (let i = 0; i < 60; i++) {
+    const pos = i % 20;
+    const lim = i >= 40 ? 12 : 11;
+    ansFailAvg[i] = pos < lim ? "A" : "B";
+  }
+  const gFailAvg = gradeRealisticMockExam(built.questions, built.pointMap, ansFailAvg, "ca1-written");
+  assert.equal(gFailAvg.passed, false);
+  assert.equal(gFailAvg.grade, "불합격");
+  assert.equal(gFailAvg.hasSubjectFail, false);
+  assert.equal(gFailAvg.averageScore, 56.7);
+
+  // 5. Backup active_session validation for submitted & unsubmitted CA1 mock exam (Codex v1.6.2 D01~D07)
+  const qRevs = Object.fromEntries(built.questions.map((q) => [q.id, q.revision]));
+  const builtSummary = buildMockSummaryFromGraded(gFailSubj);
+  assert.equal(builtSummary.averageScore, 78.3);
+  assert.equal(builtSummary.hasSubjectFail, true);
+  assert.equal(builtSummary.failedSubjects.length, 1);
+
+  const validCa1Sess = {
+    session_id: "sess-ca1-1",
+    version: 1,
+    exam_id: "ca1-written",
+    quiz_mode: "mock",
+    title: "실전 모의고사",
+    short_label: "실전 모의고사",
+    question_ids: built.questionIds,
+    question_revisions: qRevs,
+    point_map: built.pointMap,
+    total_points: 300,
+    current_index: 59,
+    mock_answers: ansFailSubj,
+    results: gFailSubj.results,
+    mock_submitted: true,
+    mock_summary: builtSummary,
+    started_at: "2026-12-30T18:20:00+09:00",
+    updated_at: "2026-12-30T18:25:00+09:00",
+  };
+  const qMap = new Map(built.questions.map((q) => [q.id, q]));
+  const okAssess = assessActiveSessionRestore(validCa1Sess, { questionsMap: qMap });
+  assert.equal(okAssess.status, "ok");
+  // D01/D02: rebuiltMockSummary preserves averageScore, hasSubjectFail, failedSubjects
+  assert.equal(okAssess.rebuiltMockSummary.averageScore, 78.3);
+  assert.equal(okAssess.rebuiltMockSummary.hasSubjectFail, true);
+  assert.equal(okAssess.rebuiltMockSummary.failedSubjects.length, 1);
+  assert.equal(okAssess.rebuiltMockSummary.failedSubjects[0].unit_id, "ca1_database");
+
+  // D03: Forging 과락 -> 합격, hasSubjectFail=false, failedSubjects=[], subjectFailed=false, or dropping partBreakdown + forging averageScore=100 MUST all be rejected!
+  assert.equal(
+    assessActiveSessionRestore(
+      { ...validCa1Sess, mock_summary: { ...builtSummary, grade: "합격", passed: true } },
+      { questionsMap: qMap }
+    ).status,
+    "invalid"
+  );
+  assert.equal(
+    assessActiveSessionRestore(
+      { ...validCa1Sess, mock_summary: { ...builtSummary, hasSubjectFail: false } },
+      { questionsMap: qMap }
+    ).status,
+    "invalid"
+  );
+  assert.equal(
+    assessActiveSessionRestore(
+      { ...validCa1Sess, mock_summary: { ...builtSummary, failedSubjects: [] } },
+      { questionsMap: qMap }
+    ).status,
+    "invalid"
+  );
+  assert.equal(
+    assessActiveSessionRestore(
+      {
+        ...validCa1Sess,
+        mock_summary: {
+          ...builtSummary,
+          partBreakdown: builtSummary.partBreakdown.map((r) => ({ ...r, subjectFailed: false })),
+        },
+      },
+      { questionsMap: qMap }
+    ).status,
+    "invalid"
+  );
+  const { partBreakdown: _omitPb, ...summaryNoPb } = builtSummary;
+  assert.equal(
+    assessActiveSessionRestore(
+      { ...validCa1Sess, mock_summary: { ...summaryNoPb, averageScore: 100 } },
+      { questionsMap: qMap }
+    ).status,
+    "invalid"
+  );
+
+  // D04: Unsubmitted & submitted CA1 mock with imbalanced subject distribution (19/20/21) rejected both on restore and grading
+  const imbalancedQs = [...built.questions];
+  imbalancedQs[0] = { ...imbalancedQs[0], unit_id: "ca1_database" }; // 19 computer, 20 spreadsheet, 21 database
+  assert.equal(validateCa1SubjectDistribution(imbalancedQs).ok, false);
+  assert.throws(
+    () => gradeRealisticMockExam(imbalancedQs, built.pointMap, ansFailSubj, "ca1-written"),
+    /INVALID_SUBJECT_DISTRIBUTION|3개 과목 각 20문항/
+  );
+  const imbMap = new Map(imbalancedQs.map((q) => [q.id, q]));
+  const unsubImbSess = {
+    session_id: "sess-ca1-unsub",
+    version: 1,
+    exam_id: "ca1-written",
+    quiz_mode: "mock",
+    title: "실전 모의고사",
+    short_label: "실전 모의고사",
+    question_ids: built.questionIds,
+    question_revisions: qRevs,
+    point_map: built.pointMap,
+    total_points: 300,
+    current_index: 0,
+    mock_answers: {},
+    results: {},
+    mock_submitted: false,
+    started_at: "2026-12-30T18:20:00+09:00",
+    updated_at: "2026-12-30T18:21:00+09:00",
+  };
+  assert.equal(assessActiveSessionRestore(unsubImbSess, { questionsMap: imbMap }).status, "invalid");
+  assert.equal(assessActiveSessionRestore(unsubImbSess, { questionsMap: qMap }).status, "ok");
+
+  // D05: partBreakdown containing null returns clean status="invalid" (never throws TypeError)
+  const nullPbAssess = assessActiveSessionRestore(
+    { ...validCa1Sess, mock_summary: { ...builtSummary, partBreakdown: [null, builtSummary.partBreakdown[1], builtSummary.partBreakdown[2]] } },
+    { questionsMap: qMap }
+  );
+  assert.equal(nullPbAssess.status, "invalid");
+
+  // D06: Tampered total_points (300 -> 999) rejected
+  assert.equal(
+    assessActiveSessionRestore({ ...validCa1Sess, total_points: 999 }, { questionsMap: qMap }).status,
+    "invalid"
+  );
+
+  // 6. Manual summary PDF outputs ALL 7 CA1 enriched fields with XSS escaping
+  const ca1PdfHtml = buildSummaryPrintHtml({
+    certName: "컴활 1급 필기",
+    createdAt: "2026-12-30T18:25:00+09:00",
+    pinnedConcepts: [{ ...ca1Concept, title: "12-1. 참조 연산자", partLabel: "2과목" }],
+    pinnedQuestions: [],
+  });
+  assert.ok(ca1PdfHtml.includes("개정 기준"));
+  assert.ok(ca1PdfHtml.includes("출제기준 항목") && ca1PdfHtml.includes("참조 연산자"));
+  assert.ok(ca1PdfHtml.includes("시험장 1줄 요약"));
+  assert.ok(ca1PdfHtml.includes("절대 참조 토글"));
+  assert.ok(ca1PdfHtml.includes("실무 메뉴 흐름"));
+  assert.ok(ca1PdfHtml.includes("정설:") && ca1PdfHtml.includes("함정:"));
+  assert.ok(ca1PdfHtml.includes("CBT 포인트:"));
+  assert.ok(!ca1PdfHtml.includes("<script>") && !ca1PdfHtml.includes("<img"));
 });

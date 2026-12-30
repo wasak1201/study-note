@@ -3481,3 +3481,173 @@ textarea,
     line-height: 1.45;
   }
 }
+
+
+/* ============================================================================
+   v1.6.2 — CA1 Enriched Concept Fields & 60-Question Subject-Fail Styles
+   ============================================================================ */
+.ca1-meta-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.ca1-meta-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ca1-rev-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--primary);
+  color: var(--primary-fg);
+  font-size: 0.74rem;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+.ca1-topic-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ca1-topic-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+.ca1-oneline-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--primary-tint);
+  border-left: 3px solid var(--primary);
+  font-size: 0.86rem;
+  word-break: keep-all;
+}
+.ca1-oneline-box strong {
+  font-size: 0.76rem;
+  color: var(--primary);
+  font-weight: 800;
+}
+.ca1-syntax-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ca1-syntax-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.ca1-syntax-label {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--primary);
+}
+.ca1-syntax-code {
+  display: block;
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.ca1-uiflow-body {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 0.86rem;
+  line-height: 1.6;
+  word-break: keep-all;
+}
+.ca1-trap-box,
+.ca1-cbt-box {
+  margin-top: 10px;
+}
+.ca1-subhead {
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+.ca1-trap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ca1-trap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.84rem;
+  word-break: keep-all;
+}
+.ca1-trap-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  line-height: 1.55;
+}
+.ca1-trap-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 7px;
+  margin-top: 2px;
+  border-radius: var(--radius-pill);
+  font-size: 0.7rem;
+  font-weight: 800;
+}
+.ca1-trap-pill.ok {
+  background: var(--success-bg);
+  color: var(--success);
+}
+.ca1-trap-pill.ng {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.ca1-cbt-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  word-break: keep-all;
+}
+.ca1-fail-chip {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--danger);
+  color: #FFFFFF;
+  font-size: 0.68rem;
+  font-weight: 800;
+  vertical-align: middle;
+}

@@ -703,13 +703,45 @@ export function buildSummaryPrintHtml({
                   <span>${escapeHtml(displayTitle)}</span>
                   <span class="ps-badge concept">${escapeHtml(c.partLabel || c.unitTitle || "개념")}</span>
                 </div>
+                ${c.revision2027Tag ? `<p class="ps-exp"><strong>개정 기준:</strong> ${escapeHtml(c.revision2027Tag)}</p>` : ""}
+                ${
+                  Array.isArray(c.coverageTopics) && c.coverageTopics.length > 0
+                    ? `<p class="ps-exp"><strong>출제기준 항목:</strong> ${c.coverageTopics.map((t) => escapeHtml(t)).join(" · ")}</p>`
+                    : ""
+                }
+                ${c.exam1LineNote ? `<p class="ps-exp"><strong>시험장 1줄 요약:</strong> ${escapeHtml(c.exam1LineNote)}</p>` : ""}
                 ${c.shortSummary ? `<p class="ps-exp"><strong>핵심 흐름:</strong> ${escapeHtml(c.shortSummary)}</p>` : ""}
                 ${c.printBodyHtml ? `<div class="ps-prose">${c.printBodyHtml}</div>` : ""}
                 ${c.printMediaHtml ? `<div class="ps-media-grid">${c.printMediaHtml}</div>` : ""}
                 ${renderTimelinePrint(c.visual?.timeline)}
                 ${renderTablePrint(c.comparisonTable || c.visual?.comparisonTable)}
+                ${
+                  Array.isArray(c.syntaxAndShortcuts) && c.syntaxAndShortcuts.length > 0
+                    ? `<ul class="ps-timeline">${c.syntaxAndShortcuts
+                        .map((s) => `<li><strong>${escapeHtml(s.label || "구문")}:</strong> <code>${escapeHtml(s.code || "")}</code></li>`)
+                        .join("")}</ul>`
+                    : ""
+                }
+                ${c.practicalUiFlow ? `<p class="ps-exp"><strong>실무 메뉴 흐름:</strong> ${escapeHtml(c.practicalUiFlow)}</p>` : ""}
+                ${
+                  Array.isArray(c.trapPatterns) && c.trapPatterns.length > 0
+                    ? `<ul class="ps-timeline">${c.trapPatterns
+                        .map(
+                          (tp) =>
+                            `<li><strong>정설:</strong> ${escapeHtml(tp.correctRule || "")}${
+                              tp.wrongTwist ? ` / <strong>함정:</strong> ${escapeHtml(tp.wrongTwist)}` : ""
+                            }</li>`
+                        )
+                        .join("")}</ul>`
+                    : ""
+                }
+                ${
+                  Array.isArray(c.cbtNewTypePoints) && c.cbtNewTypePoints.length > 0
+                    ? `<ul class="ps-timeline">${c.cbtNewTypePoints.map((pt) => `<li><strong>CBT 포인트:</strong> ${escapeHtml(pt)}</li>`).join("")}</ul>`
+                    : ""
+                }
                 ${c.pitfalls ? `<div class="ps-pitfall"><strong>함정 · 주의:</strong> ${escapeHtml(c.pitfalls)}</div>` : ""}
-                ${c.memoryTip ? `<div class="ps-tip"><strong>암기 팁:</strong> ${escapeHtml(c.memoryTip)}</div>` : ""}
+                ${c.memoryTip && c.memoryTip !== c.exam1LineNote ? `<div class="ps-tip"><strong>암기 팁:</strong> ${escapeHtml(c.memoryTip)}</div>` : ""}
               </section>
             `;
           })

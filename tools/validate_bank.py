@@ -28,7 +28,7 @@ if hasattr(sys.stderr, "reconfigure"):
 KST = dt.timezone(dt.timedelta(hours=9))
 
 SCHEMA_VERSION = "1.0.0"
-VALID_EXAMS = {"kh-advanced", "kbs-korean", "gas-practical"}
+VALID_EXAMS = {"kh-advanced", "kbs-korean", "gas-practical", "ca1-written"}
 VALID_QUESTION_TYPES = {"mcq", "short", "essay", "calculation", "composite"}
 VALID_SUB_TYPES = {"mcq", "short", "essay", "calculation"}
 VALID_SOURCE_TYPES = {"official_past", "derived_variation", "original_theory", "expected"}

@@ -1,5 +1,7 @@
 import {
   APP_VERSION,
+  CA1_CANONICAL_PARTS,
+  CA1_MOCK_EXAM_CONFIG,
   DEFAULT_ACCENT_COLOR,
   EXAM_LABELS,
   EXAM_PAST_CONFIG,
@@ -70,6 +72,7 @@ import {
   executeRestoreCommitFlow,
   getActiveSessionPrintSignature,
   isValidFiveChoiceMcq,
+  isValidFourChoiceMcq,
   recoverQuizSaveFromTransientError,
   resolveQuizNextBoundaryAction,
   resolveQuizResumeTarget,
@@ -83,6 +86,9 @@ import {
 } from "./past_exam.js";
 import {
   buildVerifiedConceptCatalog,
+  renderCa1HeaderMetaHtml,
+  renderCa1PracticeToolsHtml,
+  renderCa1TrapAndCbtHtml,
   renderConceptDetailHtml,
   renderConceptInlineHtml,
   renderConceptVisualHtml,
@@ -1669,7 +1675,11 @@ function renderHomeView() {
         <span>
           <div class="quick-entry-title">실전 모의고사</div>
           <div class="quick-entry-sub">${
-            certId === "kh-advanced" ? "50문항 · 100점 등급 채점" : `전 범위 ${data.eligible.length}문항`
+            certId === "kh-advanced"
+              ? "50문항 · 100점 등급 채점"
+              : certId === "ca1-written"
+              ? "60문항 · 과락 40 · 평균 60"
+              : `전 범위 ${data.eligible.length}문항`
           }</div>
         </span>
       </button>
@@ -1678,7 +1688,13 @@ function renderHomeView() {
         <span class="quick-entry-ico" aria-hidden="true">${svgIcon("clipboard-check")}</span>
         <span>
           <div class="quick-entry-title">파트별 문제풀이</div>
-          <div class="quick-entry-sub">9개 파트 선택 집중 풀이</div>
+          <div class="quick-entry-sub">${
+            certId === "ca1-written"
+              ? "3개 과목 선택 집중 풀이"
+              : certId === "kh-advanced"
+              ? "9개 파트 선택 집중 풀이"
+              : "과목·파트별 집중 풀이"
+          }</div>
         </span>
       </button>
 
@@ -2002,6 +2018,12 @@ async function renderConceptsView() {
 
     // Strip redundant leading "38-1. " style prefix if already visually structured cleanly, while keeping official title intact
     const displayTitle = concept.title;
+    const ca1HeaderMetaHtml = renderCa1HeaderMetaHtml(concept);
+    const ca1PracticeToolsHtml = renderCa1PracticeToolsHtml(concept);
+    const ca1TrapAndCbtHtml = renderCa1TrapAndCbtHtml(concept);
+    const showDistinctMemoryTip = Boolean(
+      concept.memoryTip && concept.memoryTip.trim() !== (concept.exam1LineNote || "").trim()
+    );
 
     conceptBlocksHtml.push(`
       <article id="concept-anchor-${escapeHtml(concept.conceptId)}" class="chapter-concept-block" data-concept-block="${escapeHtml(concept.conceptId)}">
@@ -2017,6 +2039,7 @@ async function renderConceptsView() {
 
         <section class="template-section">
           <div class="template-section-head">${svgIcon("book-open", "ico-sm")}<span>${sectionLabels.s1}</span></div>
+          ${ca1HeaderMetaHtml}
           ${
             concept.shortSummary
               ? `<div class="flow-highlight-box" style="margin-bottom:10px;">${escapeHtml(concept.shortSummary)}</div>`
@@ -2031,19 +2054,20 @@ async function renderConceptsView() {
         </section>
 
         ${
-          mediaHtml || visualHtml
+          mediaHtml || visualHtml || ca1PracticeToolsHtml
             ? `
               <section class="template-section">
                 <div class="template-section-head">${svgIcon("layers", "ico-sm")}<span>${sectionLabels.s2}</span></div>
                 ${mediaHtml ? `<div style="margin-bottom:10px;">${mediaHtml}</div>` : ""}
                 ${visualHtml}
+                ${ca1PracticeToolsHtml}
               </section>
             `
             : ""
         }
 
         ${
-          concept.pitfalls || concept.memoryTip
+          concept.pitfalls || showDistinctMemoryTip || ca1TrapAndCbtHtml
             ? `
               <section class="template-section">
                 <div class="template-section-head warn">${svgIcon("flag", "ico-sm")}<span>${sectionLabels.s3}</span></div>
@@ -2052,8 +2076,9 @@ async function renderConceptsView() {
                     ? `<div class="pitfall-warm-box"><strong>함정 · 주의</strong><div class="theory-prose" style="margin-top:4px;">${renderConceptDetailHtml(concept.pitfalls)}</div></div>`
                     : ""
                 }
+                ${ca1TrapAndCbtHtml}
                 ${
-                  concept.memoryTip
+                  showDistinctMemoryTip
                     ? `<div class="memory-sage-box"><strong>암기 팁</strong><div style="margin-top:4px;">${escapeHtml(concept.memoryTip)}</div></div>`
                     : ""
                 }
@@ -2217,9 +2242,15 @@ async function renderConceptsView() {
 // ---------------------------------------------------------------------------
 
 function startRealisticMockExam(certId, eligibleQuestions) {
+  const targetCount =
+    certId === "kh-advanced"
+      ? KH_MOCK_EXAM_CONFIG.totalQuestions
+      : certId === "ca1-written"
+      ? CA1_MOCK_EXAM_CONFIG.totalQuestions
+      : Math.min(50, eligibleQuestions.length);
   const built = buildRealisticMockExam(eligibleQuestions, {
     examId: certId,
-    targetCount: certId === "kh-advanced" ? KH_MOCK_EXAM_CONFIG.totalQuestions : Math.min(50, eligibleQuestions.length),
+    targetCount,
   });
   if (!built.ok || built.questionIds.length === 0) {
     showToast(built.reason || "모의고사를 출제할 수 있는 문항이 부족합니다.");
@@ -2656,12 +2687,33 @@ function renderQuizHubView() {
   const actualPartCount = Math.min(finalPartPool.length, state.quizForm.partCount || 10);
   const validFiveMcqCount =
     certId === "kh-advanced" ? allEligible.filter(isValidFiveChoiceMcq).length : allEligible.length;
+  const ca1SubjectShortages =
+    certId === "ca1-written"
+      ? CA1_CANONICAL_PARTS.map((p) => {
+          const cnt = allEligible.filter((q) => q.unit_id === p.unit_id && isValidFourChoiceMcq(q)).length;
+          return { ...p, count: cnt, ok: cnt >= p.mock_quota };
+        }).filter((s) => !s.ok)
+      : [];
   const canStartRealisticMock =
     certId === "kh-advanced"
       ? validFiveMcqCount >= KH_MOCK_EXAM_CONFIG.totalQuestions
+      : certId === "ca1-written"
+      ? ca1SubjectShortages.length === 0
       : allEligible.length > 0;
   const mockTargetCount =
-    certId === "kh-advanced" ? KH_MOCK_EXAM_CONFIG.totalQuestions : Math.min(50, allEligible.length);
+    certId === "kh-advanced"
+      ? KH_MOCK_EXAM_CONFIG.totalQuestions
+      : certId === "ca1-written"
+      ? CA1_MOCK_EXAM_CONFIG.totalQuestions
+      : Math.min(50, allEligible.length);
+  const mockBadgeText =
+    certId === "ca1-written"
+      ? `${mockTargetCount}문항 · 3과목×20`
+      : `${mockTargetCount}문항 · 100점`;
+  const mockDescHtml =
+    certId === "ca1-written"
+      ? `대한상공회의소 공식 시험 기준에 따라 <strong>3개 과목 각 20문항(총 60문항 · 문항당 5점 · 과목당 100점)</strong>을 고정 출제합니다. 최종 제출 시 <strong>과목당 40점 미만 과락</strong>과 <strong>3과목 평균 60점 이상 합격</strong> 여부를 판정합니다.`
+      : `한능검 심화 공개 경향 기반 <strong>추정 출제 비중 모델</strong>(전근대·근현대·주제통합)과 차등 배점(1·2·3점, 총 100점)을 적용해 <strong>50문항</strong>을 고정 출제합니다. 최종 제출 시 1~3급 등급과 취약 영역을 분석합니다.`;
 
   els.main.innerHTML = `
     ${renderSnapshotSyncErrorBannerHtml()}
@@ -2697,18 +2749,20 @@ function renderQuizHubView() {
       </button>
     </div>
 
-    <!-- ① 실전 모의고사 (50문항 고정 · 100점 배점 · 등급 채점 · 타이머 없음) (REQ §13) -->
+    <!-- ① 실전 모의고사 (타이머 없음) (REQ §13) -->
     <section class="mode-card">
       <div class="mode-card-header">
         <h2 class="card-title">1. 실전 모의고사</h2>
-        <span class="mode-badge">${mockTargetCount}문항 · 100점</span>
+        <span class="mode-badge">${mockBadgeText}</span>
       </div>
-      <p class="helper-text">
-        한능검 심화 공개 경향 기반 <strong>추정 출제 비중 모델</strong>(전근대·근현대·주제통합)과 차등 배점(1·2·3점, 총 100점)을 적용해 <strong>50문항</strong>을 고정 출제합니다. 최종 제출 시 1~3급 등급과 취약 영역을 분석합니다.
-      </p>
+      <p class="helper-text">${mockDescHtml}</p>
       ${
         !canStartRealisticMock && certId === "kh-advanced"
           ? `<div class="banner warn" style="margin-bottom:10px;font-size:0.82rem;">실전 모의고사는 유효한 고유 5지선다 50문항 이상이 필요합니다 (현재 ${validFiveMcqCount}문항).</div>`
+          : !canStartRealisticMock && certId === "ca1-written"
+          ? `<div class="banner warn" style="margin-bottom:10px;font-size:0.82rem;">컴활 1급 실전 모의고사는 3개 과목 각 20문항 이상이 필요합니다 (부족: ${escapeHtml(
+              ca1SubjectShortages.map((s) => `${s.short_title} ${s.count}/20`).join(", ")
+            )}).</div>`
           : ""
       }
       <button id="btn-start-mock" class="btn btn-primary btn-block" type="button" ${
@@ -4056,13 +4110,21 @@ function renderMockResultReportHtml(ms) {
   const safePartBreakdown = Array.isArray(ms.partBreakdown)
     ? ms.partBreakdown.filter((r) => r && typeof r === "object")
     : [];
+  const isCa1Mode = typeof ms.averageScore === "number" && Number.isFinite(ms.averageScore);
   const weakNames = safeWeakParts.map((w) => `${w.shortTitle}(${w.accuracy}%)`).join(", ");
+  const failedSubjectNames = Array.isArray(ms.failedSubjects)
+    ? ms.failedSubjects.map((f) => `${f.shortTitle} ${f.earnedPoints}점`).join(", ")
+    : "";
   return `
     <section class="mock-result-banner">
       <div style="font-size:0.82rem;font-weight:800;color:var(--primary);">실전 모의고사 채점 결과</div>
       <div class="mock-grade-hero">
         <div>
-          <div class="mock-score-big">${ms.score}점 <span style="font-size:0.9rem;font-weight:700;color:var(--text-muted);">/ ${ms.maxPoints}점</span></div>
+          ${
+            isCa1Mode
+              ? `<div class="mock-score-big">평균 ${ms.averageScore}점 <span style="font-size:0.86rem;font-weight:700;color:var(--text-muted);">/ 100점 (총 ${ms.score}/${ms.maxPoints}점)</span></div>`
+              : `<div class="mock-score-big">${ms.score}점 <span style="font-size:0.9rem;font-weight:700;color:var(--text-muted);">/ ${ms.maxPoints}점</span></div>`
+          }
           <div class="muted" style="font-size:0.8rem;margin-top:2px;">
             정답 ${ms.correctCount} · 오답 ${ms.wrongCount} · 미응답 ${ms.unansweredCount}
           </div>
@@ -4075,23 +4137,38 @@ function renderMockResultReportHtml(ms) {
       </div>
 
       ${
-        weakNames
+        isCa1Mode && ms.hasSubjectFail
+          ? `<div class="banner danger" style="margin:8px 0;padding:8px 10px;font-size:0.82rem;"><strong>과목 과락 (40점 미만):</strong> ${escapeHtml(failedSubjectNames)} — 전 과목 40점 이상 · 평균 60점 이상이어야 합격입니다.</div>`
+          : isCa1Mode && ms.passed === false
+          ? `<div class="pitfall-warm-box" style="margin:8px 0;padding:8px 10px;font-size:0.82rem;"><strong>평균 미달:</strong> 전 과목 40점 이상이나 3과목 평균이 60점 미만(${ms.averageScore}점)입니다.</div>`
+          : weakNames
           ? `<div class="pitfall-warm-box" style="margin:8px 0;padding:8px 10px;font-size:0.82rem;"><strong>취약 영역:</strong> ${escapeHtml(weakNames)}</div>`
-          : `<div class="banner success" style="margin:8px 0;padding:8px 10px;font-size:0.82rem;">전 영역 고르게 안정적인 성적을 기록했습니다.</div>`
+          : `<div class="banner success" style="margin:8px 0;padding:8px 10px;font-size:0.82rem;">${
+              isCa1Mode
+                ? "전 과목 40점 이상 · 평균 60점 이상으로 합격 기준을 충족했습니다."
+                : "전 영역 고르게 안정적인 성적을 기록했습니다."
+            }</div>`
       }
 
       ${
         safePartBreakdown.length > 0
           ? `
-            <details class="exp-ladder-accordion" style="margin-top:8px;">
-              <summary>시대 · 파트별 정답률 보기 (${safePartBreakdown.length}개 영역)</summary>
+            <details class="exp-ladder-accordion" style="margin-top:8px;" ${isCa1Mode ? "open" : ""}>
+              <summary>${
+                isCa1Mode
+                  ? `과목별 성적 · 과락 판정 (${safePartBreakdown.length}과목)`
+                  : `시대 · 파트별 정답률 보기 (${safePartBreakdown.length}개 영역)`
+              }</summary>
               <div class="exp-ladder-body" style="padding:8px 10px;">
                 <div class="mock-part-grid">
                   ${safePartBreakdown
                     .map(
                       (row) => `
-                        <div class="mock-part-row ${row.accuracy < 70 && row.wrong > 0 ? "weak" : ""}">
-                          <span style="font-weight:700;">${escapeHtml(row.shortTitle)}</span>
+                        <div class="mock-part-row ${row.subjectFailed || (row.accuracy < 70 && row.wrong > 0) ? "weak" : ""}">
+                          <span style="font-weight:700;">
+                            ${escapeHtml(row.shortTitle)}
+                            ${row.subjectFailed ? `<span class="ca1-fail-chip">과락</span>` : ""}
+                          </span>
                           <span>${row.correct}/${row.total} (${row.accuracy}%) · ${row.earnedPoints}/${row.maxPoints}점</span>
                         </div>
                       `
