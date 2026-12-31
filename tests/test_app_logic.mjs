@@ -56,6 +56,7 @@ import {
   gradeRealisticMockExam,
   hasCanonicalFiveChoiceOrder,
   isBulkQuizMode,
+  isModalOnlyPopTransition,
   isValidAnswerTokenForQuestion,
   isValidFiveChoiceMcq,
   isValidFourChoiceMcq,
@@ -4054,4 +4055,71 @@ test("36. v1.7.1 Dedicated Heritage Encyclopedia Cards: Filtering, UNESCO Chip, 
 
   // Normal concept without heritageCards returns empty string
   assert.equal(renderHeritageCardsHtml({ conceptId: "KH-P01-C01-S01", heritageCards: [] }, urlMap, "ALL"), "");
+});
+
+test("37. v1.7.2 Image Zoom Back Regression: Modal-only pop preserves active sub-concept, filter & scroll", () => {
+  const targetSameSub = buildSpaHistoryEntry(
+    {
+      tab: "concepts",
+      conceptLevel: "detail",
+      partKey: "KH-P09",
+      chapterKey: "ch46",
+      conceptId: "KH-P09-C46-S04",
+      modalId: null,
+    },
+    3
+  );
+  // Closing image-modal on the exact same sub-concept -> modal-only fast path (no re-render / no jump to S01)
+  assert.equal(
+    isModalOnlyPopTransition(
+      {
+        openModalId: "image-modal",
+        tab: "concepts",
+        quizSubView: "hub",
+        conceptLevel: "detail",
+        partKey: "KH-P09",
+        chapterKey: "ch46",
+        conceptId: "KH-P09-C46-S04",
+      },
+      targetSameSub
+    ),
+    true
+  );
+
+  // If sub-concept actually changed or no modal was open -> must perform normal view transition
+  assert.equal(
+    isModalOnlyPopTransition(
+      {
+        openModalId: "image-modal",
+        tab: "concepts",
+        quizSubView: "hub",
+        conceptLevel: "detail",
+        partKey: "KH-P09",
+        chapterKey: "ch46",
+        conceptId: "KH-P09-C46-S05",
+      },
+      targetSameSub
+    ),
+    false
+  );
+  assert.equal(
+    isModalOnlyPopTransition(
+      {
+        openModalId: null,
+        tab: "concepts",
+        quizSubView: "hub",
+        conceptLevel: "detail",
+        partKey: "KH-P09",
+        chapterKey: "ch46",
+        conceptId: "KH-P09-C46-S04",
+      },
+      targetSameSub
+    ),
+    false
+  );
+
+  // Verify app.js syncs replaceSpaHistory on sub-concept switch & uses modal-only fast path
+  const appSrc = fs.readFileSync(path.join(ROOT, "app/js/app.js"), "utf-8");
+  assert.match(appSrc, /isModalOnlyPopTransition\(/);
+  assert.match(appSrc, /replaceSpaHistory\(\{\s*conceptId:\s*cid\s*\}\)/);
 });

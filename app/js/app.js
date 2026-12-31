@@ -74,6 +74,7 @@ import {
   getActiveSessionPrintSignature,
   getOrderedChoicesForQuestion,
   isBulkQuizMode,
+  isModalOnlyPopTransition,
   isValidFiveChoiceMcq,
   isValidFourChoiceMcq,
   recoverQuizSaveFromTransientError,
@@ -558,17 +559,39 @@ function applySpaHistoryState(target) {
     preserveQuizDraftOnLeave();
   }
 
+  const openModalId = getTopOpenModalId();
+  const modalOnlyClose = isModalOnlyPopTransition(
+    {
+      openModalId,
+      tab: state.tab,
+      quizSubView: state.quizSubView,
+      conceptLevel: state.conceptNav.level,
+      partKey: state.conceptNav.partKey,
+      chapterKey: state.conceptNav.chapterKey,
+      conceptId: state.conceptNav.focusConceptId,
+    },
+    target
+  );
+
   closeAllModalsForPopState(null);
 
   state.historyDepth = Number.isInteger(target.depth) && target.depth >= 0 ? target.depth : 0;
   state.historyEntry = target;
+
+  // Fast path: closing image zoom or any modal on the exact same screen preserves sub-concept, filter & scroll!
+  if (modalOnlyClose) {
+    return;
+  }
+
   state.quizSubView = target.quizSubView || "hub";
+  const prevHeritageCats = state.conceptNav?.heritageCategoryByConcept || {};
   state.conceptNav = {
     level: target.conceptLevel || "parts",
     partKey: target.partKey ?? null,
     chapterKey: target.chapterKey ?? null,
     focusConceptId: target.conceptId ?? null,
     revealedCloze: new Set(),
+    heritageCategoryByConcept: prevHeritageCats,
   };
   state.conceptReturnContext = target.returnContext ? { ...target.returnContext } : null;
 
@@ -2373,6 +2396,7 @@ async function renderConceptsView() {
       if (nextMode === "card" && !state.conceptNav.focusConceptId && activeSubConcept) {
         state.conceptNav.focusConceptId = activeSubConcept.conceptId;
       }
+      replaceSpaHistory({ conceptId: state.conceptNav.focusConceptId });
       await renderConceptsView();
     });
   }
@@ -2382,6 +2406,7 @@ async function renderConceptsView() {
       const cid = sbtn.dataset.selectSub;
       if (!cid) return;
       state.conceptNav.focusConceptId = cid;
+      replaceSpaHistory({ conceptId: cid });
       if (detailViewMode === "all") {
         const anchor = document.getElementById(`concept-anchor-${cid}`);
         if (anchor) {
@@ -2400,6 +2425,7 @@ async function renderConceptsView() {
   document.getElementById("btn-sub-prev")?.addEventListener("click", async () => {
     if (!prevSub) return;
     state.conceptNav.focusConceptId = prevSub.conceptId;
+    replaceSpaHistory({ conceptId: prevSub.conceptId });
     await renderConceptsView();
     window.scrollTo({ top: 0, behavior: "instant" });
   });
@@ -2407,6 +2433,7 @@ async function renderConceptsView() {
   document.getElementById("btn-sub-next")?.addEventListener("click", async () => {
     if (!nextSub) return;
     state.conceptNav.focusConceptId = nextSub.conceptId;
+    replaceSpaHistory({ conceptId: nextSub.conceptId });
     await renderConceptsView();
     window.scrollTo({ top: 0, behavior: "instant" });
   });

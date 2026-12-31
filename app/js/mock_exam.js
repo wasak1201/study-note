@@ -1820,3 +1820,23 @@ export function buildSpaHistoryEntry(view = {}, depth = 0) {
     returnContext: view.returnContext ? { ...view.returnContext } : null,
   };
 }
+
+/**
+ * Detects whether a popstate transition ONLY closes an open modal overlay on the exact same
+ * underlying screen (tab, quizSubView, concept drilldown & active sub-concept).
+ * When true, the caller closes modals and restores scroll position WITHOUT re-rendering the view.
+ */
+export function isModalOnlyPopTransition(currentView = {}, targetEntry = null) {
+  if (!targetEntry || !targetEntry.studynoteNav) return false;
+  if (!currentView.openModalId) return false;
+  if (targetEntry.modalId) return false;
+  if ((currentView.tab || "home") !== (targetEntry.tab || "home")) return false;
+  if ((currentView.quizSubView || "hub") !== (targetEntry.quizSubView || "hub")) return false;
+  if ((currentView.tab || "home") === "concepts") {
+    if ((currentView.conceptLevel || "parts") !== (targetEntry.conceptLevel || "parts")) return false;
+    if ((currentView.partKey ?? null) !== (targetEntry.partKey ?? null)) return false;
+    if ((currentView.chapterKey ?? null) !== (targetEntry.chapterKey ?? null)) return false;
+    if ((currentView.conceptId ?? null) !== (targetEntry.conceptId ?? null)) return false;
+  }
+  return true;
+}
