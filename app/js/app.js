@@ -4937,7 +4937,7 @@ async function renderQuizView() {
         isPendingMock
           ? `
             <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <span class="muted" style="font-size:0.78rem;">선택 완료 ${
+              <span id="quiz-mock-answered-count" class="muted" style="font-size:0.78rem;">선택 완료 ${
                 Object.values(session.mock_answers || {}).filter(Boolean).length
               } / ${total}문항</span>
               <button id="btn-mock-submit-inline" class="btn btn-secondary btn-sm" type="button">일괄 채점하기</button>
@@ -5135,18 +5135,37 @@ async function renderQuizView() {
         session.draft_choice = null;
         session.draft_choices = { ...(session.draft_choices || {}), [idx]: cid };
       }
-      const saveRes = await persistActiveQuizSession();
-      if (saveRes?.ok === false) return;
-      render();
+      // In-place DOM update: avoid full render() & image blob teardown/reload layout shift (v1.7.4)
+      for (const cb of els.main.querySelectorAll("[data-choice-id]")) {
+        cb.classList.toggle("selected", cb.dataset.choiceId === cid);
+      }
+      const confirmBtn = document.getElementById("btn-confirm-mcq");
+      if (confirmBtn && !state.quiz.busy) {
+        confirmBtn.disabled = false;
+      }
+      const answeredCountEl = document.getElementById("quiz-mock-answered-count");
+      if (answeredCountEl && isPendingMock) {
+        const answeredCnt = Object.values(session.mock_answers || {}).filter(Boolean).length;
+        answeredCountEl.textContent = `선택 완료 ${answeredCnt} / ${total}문항`;
+      }
+      await persistActiveQuizSession();
     });
   }
 
   for (const sbtn of els.main.querySelectorAll("[data-strike-id]")) {
     sbtn.addEventListener("click", () => {
+      if (state.quiz.busy || submitted) return;
       const cid = sbtn.dataset.strikeId;
-      if (state.quiz.struckChoices.has(cid)) state.quiz.struckChoices.delete(cid);
-      else state.quiz.struckChoices.add(cid);
-      render();
+      const nextStruck = !state.quiz.struckChoices.has(cid);
+      if (nextStruck) state.quiz.struckChoices.add(cid);
+      else state.quiz.struckChoices.delete(cid);
+      // In-place DOM toggle: zero image reload or scroll jump (v1.7.4)
+      sbtn.classList.toggle("active", nextStruck);
+      for (const cb of els.main.querySelectorAll("[data-choice-id]")) {
+        if (cb.dataset.choiceId === cid) {
+          cb.classList.toggle("struck", nextStruck);
+        }
+      }
     });
   }
 

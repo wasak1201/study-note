@@ -4129,3 +4129,17 @@ test("37. v1.7.2 Image Zoom Back Regression: Modal-only pop preserves active sub
     /if\s*\(state\.conceptNav\.focusConceptId\)\s*\{\s*const focusId = state\.conceptNav\.focusConceptId;\s*state\.conceptNav\.focusConceptId = null;/
   );
 });
+
+test("38. v1.7.4 Quiz Choice & Strike In-Place DOM Update (Zero Image Reload / Zero Scroll Jump)", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "app/js/app.js"), "utf-8");
+  const choiceBlockMatch = appSrc.match(
+    /for\s*\(const btn of els\.main\.querySelectorAll\("\[data-choice-id\]"\)\)[\s\S]*?for\s*\(const sbtn of els\.main\.querySelectorAll\("\[data-strike-id\]"\)\)[\s\S]*?document\.getElementById\("btn-confirm-mcq"\)/
+  );
+  assert.ok(choiceBlockMatch, "Quiz choice & strike handler block must exist");
+  const block = choiceBlockMatch[0];
+  // Must update DOM classes & counters in-place instead of calling full render()
+  assert.match(block, /cb\.classList\.toggle\("selected"/);
+  assert.match(block, /quiz-mock-answered-count/);
+  assert.match(block, /cb\.classList\.toggle\("struck"/);
+  assert.doesNotMatch(block, /\brender\(\)\s*;/);
+});

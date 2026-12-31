@@ -1,4 +1,4 @@
-export const APP_VERSION = "1.7.3";
+export const APP_VERSION = "1.7.4";
 export const DB_NAME = "studynote_db_v1";
 export const DB_VERSION = 2;
 export const BACKUP_FORMAT_VERSION = "1.0.0";
