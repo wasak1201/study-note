@@ -4,6 +4,7 @@ import {
   CA1_CANONICAL_PARTS,
   CA1_MOCK_EXAM_CONFIG,
   KH_MOCK_EXAM_CONFIG,
+  getActivePackIdsForExam,
   getKstIsoNow,
   isValidIsoDateTime,
   isValidYmdDate,
@@ -20,12 +21,16 @@ import {
   evaluateCa1Result,
   evaluateKhGrade,
   gradeRealisticMockExam,
+  hasCanonicalFiveChoiceOrder,
+  isBulkQuizMode,
   isValidAnswerTokenForQuestion,
   isValidFiveChoiceMcq,
   isValidFourChoiceMcq,
   validateCa1SubjectDistribution,
   validateMockPointMap,
+  validatePastExamPointMap,
 } from "./mock_exam.js";
+import { validateOfficialPastSessionQuestions } from "./past_exam.js";
 
 const RE_VALID_CHOICE_TOKEN = /^[A-E]$/;
 const VALID_SELF_GRADE_TOKENS = new Set(["correct", "partial", "wrong"]);
@@ -219,6 +224,9 @@ function canonicalBackupBody(payload) {
   if (payload.concept_state !== undefined) {
     body.concept_state = payload.concept_state;
   }
+  if (payload.past_exam_records !== undefined) {
+    body.past_exam_records = payload.past_exam_records;
+  }
   return JSON.stringify(body);
 }
 
@@ -280,24 +288,52 @@ export function assessActiveSessionRestore(s, context = {}) {
   }
 
   const quizMode = s.quiz_mode ?? "instant";
-  if (!["instant", "mock"].includes(quizMode)) {
+  const isBulkMode = isBulkQuizMode(quizMode);
+  if (!["instant", "mock", "past_exam"].includes(quizMode)) {
     return { status: "invalid", error: `active_session.quiz_mode 값이 올바르지 않습니다: ${s.quiz_mode}` };
   }
   if (s.mock_submitted !== undefined && typeof s.mock_submitted !== "boolean") {
     return { status: "invalid", error: "active_session.mock_submitted는 boolean이어야 합니다." };
   }
-  if (s.mock_submitted === true && quizMode !== "mock") {
+  if (s.mock_submitted === true && !isBulkMode) {
     return {
       status: "invalid",
-      error: "active_session.mock_submitted=true는 모의고사(quiz_mode='mock')에서만 허용됩니다.",
+      error: "active_session.mock_submitted=true는 일괄 채점 모드(mock/past_exam)에서만 허용됩니다.",
     };
   }
-  if (quizMode === "mock") {
+  if (isBulkMode) {
     if (!isNonEmptyString(s.exam_id)) {
       return {
         status: "invalid",
-        error: "모의고사 세션(quiz_mode='mock')에는 유효한 active_session.exam_id가 필수입니다.",
+        error: `일괄 채점 세션(quiz_mode='${quizMode}')에는 유효한 active_session.exam_id가 필수입니다.`,
       };
+    }
+    if (quizMode === "past_exam") {
+      if (!isPositiveInt(s.exam_round)) {
+        return {
+          status: "invalid",
+          error: "공식 기출 세션(quiz_mode='past_exam')에는 양의 정수 active_session.exam_round가 필수입니다.",
+        };
+      }
+      if (!isNonEmptyString(s.attempt_id)) {
+        return {
+          status: "invalid",
+          error: "공식 기출 세션(quiz_mode='past_exam')에는 비어 있지 않은 active_session.attempt_id가 필수입니다.",
+        };
+      }
+      // Static ID/round/order check even without live questionsMap (APP-D01)
+      if (s.exam_id === "kh-advanced") {
+        const rPad = String(s.exam_round).padStart(3, "0");
+        for (let i = 0; i < len; i++) {
+          const expectedId = `HP-${rPad}${String(i + 1).padStart(3, "0")}`;
+          if (s.question_ids[i] !== expectedId) {
+            return {
+              status: "invalid",
+              error: `공식 기출 세션 ${i + 1}번 문항 ID('${s.question_ids[i]}')가 기대 공식 ID('${expectedId}')와 불일치합니다.`,
+            };
+          }
+        }
+      }
     }
   } else if (s.exam_id !== undefined && s.exam_id !== null && !isNonEmptyString(s.exam_id)) {
     return { status: "invalid", error: "active_session.exam_id 형식이 올바르지 않습니다." };
@@ -354,7 +390,7 @@ export function assessActiveSessionRestore(s, context = {}) {
     if (v.unanswered === true && (v.selectedChoiceId != null || v.result !== "wrong")) {
       return `${loc} 미응답 결과의 정합성이 깨졌습니다.`;
     }
-    if (quizMode === "mock") {
+    if (isBulkMode) {
       const rawAns = s.mock_answers ? s.mock_answers[idx] : null;
       const normAns = rawAns === undefined || rawAns === "" ? null : rawAns;
       const normSel = v.selectedChoiceId === undefined || v.selectedChoiceId === "" ? null : v.selectedChoiceId;
@@ -385,9 +421,21 @@ export function assessActiveSessionRestore(s, context = {}) {
   });
   if (resultsErr) return { status: "invalid", error: resultsErr };
 
-  // Point map, distribution & total_points validation (Codex v1.6.2 D06)
+  // Point map, distribution & total_points validation (Codex v1.6.2 D06 + R80-D29 past_exam)
   let expectedTotalPoints = null;
-  if (quizMode === "mock" && s.exam_id === "kh-advanced") {
+  if (quizMode === "past_exam" && s.exam_id === "kh-advanced") {
+    if (len !== KH_MOCK_EXAM_CONFIG.totalQuestions) {
+      return {
+        status: "invalid",
+        error: `한국사 심화 공식 기출 세션은 정확히 ${KH_MOCK_EXAM_CONFIG.totalQuestions}문항이어야 합니다 (현재 ${len}문항).`,
+      };
+    }
+    const ptCheck = validatePastExamPointMap(s.question_ids, s.point_map, "kh-advanced");
+    if (!ptCheck.ok) {
+      return { status: "invalid", error: `active_session.point_map 오류: ${ptCheck.reason}` };
+    }
+    expectedTotalPoints = ptCheck.totalPoints;
+  } else if (quizMode === "mock" && s.exam_id === "kh-advanced") {
     if (len !== KH_MOCK_EXAM_CONFIG.totalQuestions) {
       return {
         status: "invalid",
@@ -437,7 +485,7 @@ export function assessActiveSessionRestore(s, context = {}) {
   }
 
   // Submission state vs results & MANDATORY mock_summary consistency (Codex §154 #1)
-  if (quizMode === "mock") {
+  if (isBulkMode) {
     const resObj = isPlainObject(s.results) ? s.results : {};
     const resKeysCount = Object.keys(resObj).length;
     if (s.mock_submitted === true) {
@@ -761,13 +809,25 @@ export function assessActiveSessionRestore(s, context = {}) {
         revisionMismatches.push({ id: qid, sessionRev: expectedRev, installedRev });
         continue;
       }
-      if (quizMode === "mock" && s.exam_id === "kh-advanced" && !isValidFiveChoiceMcq(q)) {
+      if (quizMode === "past_exam" && s.exam_id === "kh-advanced" && !hasCanonicalFiveChoiceOrder(q)) {
+        return {
+          status: "invalid",
+          error: `active_session 문항(${qid})의 선지 순서가 공식 A~E와 불일치합니다.`,
+        };
+      }
+      if (quizMode === "mock" && q.source_type === "official_past") {
+        return {
+          status: "invalid",
+          error: `자체 제작 모의고사 세션에 공식 기출 문항(${qid})이 포함되어 있습니다.`,
+        };
+      }
+      if (isBulkMode && s.exam_id === "kh-advanced" && !isValidFiveChoiceMcq(q)) {
         return {
           status: "invalid",
           error: `active_session 문항(${qid})이 유효한 5지선다 객관식이 아닙니다.`,
         };
       }
-      if (quizMode === "mock" && s.exam_id === "ca1-written" && !isValidFourChoiceMcq(q)) {
+      if (isBulkMode && s.exam_id === "ca1-written" && !isValidFourChoiceMcq(q)) {
         return {
           status: "invalid",
           error: `active_session 문항(${qid})이 유효한 4지선다 객관식이 아닙니다.`,
@@ -805,6 +865,19 @@ export function assessActiveSessionRestore(s, context = {}) {
       };
     }
 
+    // Validate official past-exam round, order, official HP pack identity, active scope & per-question official points (APP-D01, D04, D06)
+    if (quizMode === "past_exam") {
+      const pastCheck = validateOfficialPastSessionQuestions(installedQuestions, {
+        examId: s.exam_id,
+        examRound: s.exam_round,
+        pointMap: s.point_map || {},
+        activePackIds: context?.activePackIds || null,
+      });
+      if (!pastCheck.ok) {
+        return { status: "invalid", error: `active_session 공식 기출 정합성 오류: ${pastCheck.reason}` };
+      }
+    }
+
     // Validate CA1 3-subject × 20-question distribution for BOTH unsubmitted and submitted sessions (Codex v1.6.2 D04)
     if (quizMode === "mock" && s.exam_id === "ca1-written") {
       const subjCheck = validateCa1SubjectDistribution(installedQuestions);
@@ -813,11 +886,11 @@ export function assessActiveSessionRestore(s, context = {}) {
       }
     }
 
-    // All questions installed with exact matching revisions -> authoritatively re-grade submitted mock!
-    if (quizMode === "mock" && s.mock_submitted === true) {
+    // All questions installed with exact matching revisions -> authoritatively re-grade submitted bulk exam!
+    if (isBulkMode && s.mock_submitted === true) {
       let regraded;
       try {
-        regraded = gradeRealisticMockExam(installedQuestions, s.point_map || {}, s.mock_answers || {}, s.exam_id);
+        regraded = gradeRealisticMockExam(installedQuestions, s.point_map || {}, s.mock_answers || {}, s.exam_id, quizMode);
       } catch (err) {
         return { status: "invalid", error: `제출 모의고사 재채점 검증 실패: ${err.message}` };
       }
@@ -1106,6 +1179,97 @@ export function validateBackupStructureSync(payload) {
     }
   }
 
+  if (payload.past_exam_records !== undefined && payload.past_exam_records !== null) {
+    if (!isPlainObject(payload.past_exam_records)) {
+      return "past_exam_records는 객체여야 합니다.";
+    }
+    for (const [eid, roundsObj] of Object.entries(payload.past_exam_records)) {
+      if (!isNonEmptyString(eid) || !isPlainObject(roundsObj)) {
+        return `past_exam_records['${eid}'] 형식이 올바르지 않습니다.`;
+      }
+      for (const [rKey, rec] of Object.entries(roundsObj)) {
+        if (!/^\d+$/.test(rKey) || !isPlainObject(rec)) {
+          return `past_exam_records['${eid}']['${rKey}'] 형식이 올바르지 않습니다.`;
+        }
+        if (!isPositiveInt(rec.exam_round) || String(rec.exam_round) !== rKey) {
+          return `past_exam_records['${eid}']['${rKey}'].exam_round가 키와 불일치합니다.`;
+        }
+        if (rec.exam_date !== undefined && rec.exam_date !== null && !isValidYmdDate(rec.exam_date)) {
+          return `past_exam_records['${eid}']['${rKey}'].exam_date 형식이 올바르지 않습니다.`;
+        }
+        if (!isNonNegInt(rec.best_score) || rec.best_score > 100) {
+          return `past_exam_records['${eid}']['${rKey}'].best_score는 0~100 정수여야 합니다.`;
+        }
+        if (!isNonNegInt(rec.latest_score) || rec.latest_score > 100) {
+          return `past_exam_records['${eid}']['${rKey}'].latest_score는 0~100 정수여야 합니다.`;
+        }
+        if (rec.best_score < rec.latest_score) {
+          return `past_exam_records['${eid}']['${rKey}'].best_score(${rec.best_score})가 latest_score(${rec.latest_score})보다 작습니다.`;
+        }
+        if (!isPositiveInt(rec.attempt_count)) {
+          return `past_exam_records['${eid}']['${rKey}'].attempt_count는 1 이상 정수여야 합니다.`;
+        }
+        if (eid === "kh-advanced") {
+          const expBestGrade = evaluateKhGrade(rec.best_score).grade;
+          const expLatestGrade = evaluateKhGrade(rec.latest_score).grade;
+          if (rec.best_grade !== expBestGrade) {
+            return `past_exam_records['${eid}']['${rKey}'].best_grade('${rec.best_grade}')가 점수(${rec.best_score}점, 기대 '${expBestGrade}')와 불일치합니다.`;
+          }
+          if (rec.latest_grade !== expLatestGrade) {
+            return `past_exam_records['${eid}']['${rKey}'].latest_grade('${rec.latest_grade}')가 점수(${rec.latest_score}점, 기대 '${expLatestGrade}')와 불일치합니다.`;
+          }
+        } else {
+          if (rec.best_grade !== null && rec.best_grade !== undefined && !isNonEmptyString(rec.best_grade)) {
+            return `past_exam_records['${eid}']['${rKey}'].best_grade 형식이 올바르지 않습니다.`;
+          }
+          if (rec.latest_grade !== null && rec.latest_grade !== undefined && !isNonEmptyString(rec.latest_grade)) {
+            return `past_exam_records['${eid}']['${rKey}'].latest_grade 형식이 올바르지 않습니다.`;
+          }
+        }
+        if (
+          !Array.isArray(rec.completed_attempt_ids) ||
+          rec.completed_attempt_ids.length === 0 ||
+          rec.completed_attempt_ids.some((id) => !isNonEmptyString(id))
+        ) {
+          return `past_exam_records['${eid}']['${rKey}'].completed_attempt_ids는 1건 이상의 문자열 배열이어야 합니다.`;
+        }
+        const uniqAttemptIds = new Set(rec.completed_attempt_ids);
+        if (uniqAttemptIds.size !== rec.completed_attempt_ids.length) {
+          return `past_exam_records['${eid}']['${rKey}'].completed_attempt_ids에 중복 ID가 있습니다.`;
+        }
+        if (rec.completed_attempt_ids.length !== rec.attempt_count) {
+          return `past_exam_records['${eid}']['${rKey}'].attempt_count(${rec.attempt_count})가 completed_attempt_ids 수(${rec.completed_attempt_ids.length})와 불일치합니다.`;
+        }
+        if (!isNonEmptyString(rec.latest_attempt_id) || !uniqAttemptIds.has(rec.latest_attempt_id)) {
+          return `past_exam_records['${eid}']['${rKey}'].latest_attempt_id가 completed_attempt_ids에 속하지 않습니다.`;
+        }
+        if (rec.latest_submitted_at !== undefined && rec.latest_submitted_at !== null && !isValidIsoDateTime(rec.latest_submitted_at)) {
+          return `past_exam_records['${eid}']['${rKey}'].latest_submitted_at 형식이 올바르지 않습니다.`;
+        }
+        if (rec.latest_wrong_question_ids !== undefined) {
+          if (
+            !Array.isArray(rec.latest_wrong_question_ids) ||
+            rec.latest_wrong_question_ids.some((id) => !isNonEmptyString(id))
+          ) {
+            return `past_exam_records['${eid}']['${rKey}'].latest_wrong_question_ids는 문자열 배열이어야 합니다.`;
+          }
+          if (new Set(rec.latest_wrong_question_ids).size !== rec.latest_wrong_question_ids.length) {
+            return `past_exam_records['${eid}']['${rKey}'].latest_wrong_question_ids에 중복 문항 ID가 있습니다.`;
+          }
+          if (eid === "kh-advanced") {
+            const rPad = String(rec.exam_round).padStart(3, "0");
+            const reRoundHp = new RegExp(`^HP-${rPad}(00[1-9]|0[1-4][0-9]|050)$`);
+            for (const wqid of rec.latest_wrong_question_ids) {
+              if (!reRoundHp.test(wqid)) {
+                return `past_exam_records['${eid}']['${rKey}'].latest_wrong_question_ids에 해당 회차 공식 문항이 아닌 ID('${wqid}')가 포함되어 있습니다.`;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   return null;
 }
 
@@ -1143,6 +1307,9 @@ export async function buildBackupJson(snapshot) {
     study_logs: snapshot.logs,
     error_reports: errorReports,
     ...(snapshot.settings?.concept_state ? { concept_state: snapshot.settings.concept_state } : {}),
+    ...(snapshot.settings?.past_exam_records !== undefined
+      ? { past_exam_records: snapshot.settings.past_exam_records }
+      : {}),
   };
 
   const checksum = await computeIntegrityHash(canonicalBackupBody(payload));
@@ -1165,7 +1332,13 @@ export async function validateBackupPayload(rawText, currentSnapshot) {
   let activeSessionDetachReason = null;
   if (payload.active_session) {
     const questionsMap = new Map((currentSnapshot?.questions || []).map((q) => [q.id, q]));
-    const assessment = assessActiveSessionRestore(payload.active_session, { questionsMap });
+    const activePackIds = currentSnapshot
+      ? getActivePackIdsForExam(currentSnapshot, payload.active_session.exam_id)
+      : null;
+    const assessment = assessActiveSessionRestore(payload.active_session, {
+      questionsMap,
+      activePackIds,
+    });
     if (assessment.status === "invalid") {
       return { valid: false, error: assessment.error };
     }

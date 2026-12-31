@@ -1,5 +1,5 @@
 /* StudyNote Offline-First Service Worker (Path-Scoped Cache Cleanup) */
-const CACHE_VERSION = "v1.6.3-20261230";
+const CACHE_VERSION = "v1.7.0-20261231";
 const SCOPE_PATH = new URL(self.registration.scope).pathname;
 const SCOPE_PREFIX = `studynote-shell:${SCOPE_PATH}:`;
 const CACHE_NAME = `${SCOPE_PREFIX}${CACHE_VERSION}`;

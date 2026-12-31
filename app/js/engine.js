@@ -24,7 +24,8 @@ export function normalizeQuizSessionDrafts(session) {
   const hasLegacyDraft = typeof session.draft_choice === "string" && session.draft_choice.trim().length > 0;
   const hasPerIndexDrafts = Object.keys(draftChoices).length > 0;
 
-  if (hasLegacyDraft && !hasPerIndexDrafts && session.quiz_mode !== "mock" && !session.results?.[idx]) {
+  const isBulk = session.quiz_mode === "mock" || session.quiz_mode === "past_exam";
+  if (hasLegacyDraft && !hasPerIndexDrafts && !isBulk && !session.results?.[idx]) {
     draftChoices[idx] = session.draft_choice;
   }
 
@@ -68,7 +69,8 @@ export function getInstantSessionUngradedInfo(session) {
  */
 export function getMaskedActiveMockQuestionIds(snapshot) {
   const sess = snapshot?.settings?.active_session;
-  if (!sess || sess.quiz_mode !== "mock" || sess.mock_submitted === true) {
+  const isBulk = sess?.quiz_mode === "mock" || sess?.quiz_mode === "past_exam";
+  if (!sess || !isBulk || sess.mock_submitted === true) {
     return new Set();
   }
   return new Set(Array.isArray(sess.question_ids) ? sess.question_ids : []);

@@ -1,4 +1,4 @@
-export const APP_VERSION = "1.6.3";
+export const APP_VERSION = "1.7.0";
 export const DB_NAME = "studynote_db_v1";
 export const DB_VERSION = 2;
 export const BACKUP_FORMAT_VERSION = "1.0.0";
@@ -144,9 +144,9 @@ export const KH_CANONICAL_PARTS = [
     unit_id: "kh_special",
     part_code: "P09",
     order: 9,
-    title: "Part 09. 주제 특강 5종",
-    short_title: "주제 특강 5종",
-    chapter_range: "ch41~ch45",
+    title: "Part 09. 주제 특강",
+    short_title: "주제 특강",
+    chapter_range: "ch41~ch46",
     expected_questions: 40,
     mock_quota: 3,
     era_group: "thematic",
@@ -360,6 +360,12 @@ export const EXAM_PAST_CONFIG = {
   "kh-advanced": {
     enabled: true,
     idPrefix: "UPH",
+    officialIdPrefix: "HP",
+    requiredLevel: "심화",
+    totalQuestions: 50,
+    totalPoints: 100,
+    allowedPoints: [1, 2, 3],
+    choiceCount: 5,
     defaultStandard: "KH-ADV-2026",
     defaultOrg: "국사편찬위원회",
     defaultSourceHint: "국사편찬위원회 한국사능력검정시험 자료실 (직접 확인)",
@@ -489,6 +495,14 @@ export function escapeHtml(str) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+/**
+ * Escapes ALL HTML first and then restores ONLY bare `<u>...</u>` pairs (no attributes)
+ * for official past-exam underlined terms while guaranteeing zero XSS risk (R80-D30).
+ */
+export function renderSafeUnderlineHtml(str) {
+  return escapeHtml(str).replace(/&lt;u&gt;([\s\S]*?)&lt;\/u&gt;/g, "<u>$1</u>");
 }
 
 export function createSessionId() {

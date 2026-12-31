@@ -24,14 +24,21 @@ import {
   evaluateSessionMutationTxState,
   evaluateSessionStartTxState,
   gradeRealisticMockExam,
+  isBulkQuizMode,
   isValidAnswerTokenForQuestion,
   isValidFiveChoiceMcq,
   isValidFourChoiceMcq,
+  mergePastExamRecord,
   validateCa1SubjectDistribution,
   validateMockPointMap,
+  validatePastExamPointMap,
 } from "./mock_exam.js";
 import { normalizeAndValidateImportManifest } from "./pack_parser.js";
-import { findPastExamDuplicate, getUserPastPackId } from "./past_exam.js";
+import {
+  findPastExamDuplicate,
+  getUserPastPackId,
+  validateOfficialPastSessionQuestions,
+} from "./past_exam.js";
 
 let dbPromise = null;
 
@@ -1429,6 +1436,7 @@ export async function resetLearningDataAtomic() {
     tx.objectStore("study_logs").clear();
     const setStore = tx.objectStore("settings");
     setStore.put({ key: "active_session", value: null, updated_at: nowIso });
+    setStore.put({ key: "past_exam_records", value: {}, updated_at: nowIso });
     setStore.put({
       key: "concept_state",
       value: { viewMode: "summary", lastConceptId: null, lastExamId: null, lastScrollY: 0, notes: {} },
@@ -1456,6 +1464,10 @@ export async function recordMockSubmissionBulkAtomic({
   questionRevisions = {},
   pointMap = {},
   examId = "kh-advanced",
+  quizMode = "mock",
+  examRound = null,
+  examDate = null,
+  attemptId = null,
   mockAnswers = {},
   activeSessionUpdate = null,
 }) {
@@ -1469,7 +1481,7 @@ export async function recordMockSubmissionBulkAtomic({
     return {
       status: "blocked",
       code: "INVALID_MOCK_COUNT",
-      reason: `실전 모의고사는 정확히 ${KH_MOCK_EXAM_CONFIG.totalQuestions}문항이어야 채점할 수 있습니다 (현재 ${questionIds.length}문항).`,
+      reason: `${quizMode === "past_exam" ? "공식 기출 실전 풀이" : "실전 모의고사"}는 정확히 ${KH_MOCK_EXAM_CONFIG.totalQuestions}문항이어야 채점할 수 있습니다 (현재 ${questionIds.length}문항).`,
     };
   }
   if (!mockAnswers || typeof mockAnswers !== "object" || Array.isArray(mockAnswers)) {
@@ -1485,7 +1497,11 @@ export async function recordMockSubmissionBulkAtomic({
     }
   }
 
-  const ptValidation = validateMockPointMap(questionIds, pointMap, examId);
+  const resolvedQuizMode = isBulkQuizMode(quizMode) ? quizMode : "mock";
+  const ptValidation =
+    resolvedQuizMode === "past_exam"
+      ? validatePastExamPointMap(questionIds, pointMap, examId)
+      : validateMockPointMap(questionIds, pointMap, examId);
   if (!ptValidation.ok) {
     return {
       status: "blocked",
@@ -1512,7 +1528,7 @@ export async function recordMockSubmissionBulkAtomic({
     const logStore = tx.objectStore("study_logs");
     const setStore = tx.objectStore("settings");
 
-    const [allPacks, allMedia, allTombs, metaRow, stdRow, backupRow, activeRow] = await Promise.all([
+    const [allPacks, allMedia, allTombs, metaRow, stdRow, backupRow, activeRow, pastRecRow] = await Promise.all([
       reqToPromise(packStore.getAll()),
       reqToPromise(mediaStore.getAll()),
       reqToPromise(tombStore.getAll()),
@@ -1520,6 +1536,7 @@ export async function recordMockSubmissionBulkAtomic({
       reqToPromise(setStore.get("target_standards_by_exam")),
       reqToPromise(setStore.get("backup_meta")),
       reqToPromise(setStore.get("active_session")),
+      reqToPromise(setStore.get("past_exam_records")),
     ]);
 
     // Phase 0: Same-transaction session ID, submission state, version & idempotency check (Codex §152 #4)
@@ -1555,6 +1572,70 @@ export async function recordMockSubmissionBulkAtomic({
         session: preservedSession,
         ...(preservedSession?.mock_summary || {}),
         results: preservedSession?.results || {},
+      };
+    }
+
+    // Mandatory attempt_id, session identity parity, and pre-write idempotency guard for official past_exam (APP-D02)
+    const resolvedRound = Number(examRound ?? activeSessionUpdate?.exam_round ?? storedSession?.exam_round ?? 0);
+    const resolvedAttemptId =
+      typeof attemptId === "string" && attemptId.trim()
+        ? attemptId.trim()
+        : typeof activeSessionUpdate?.attempt_id === "string" && activeSessionUpdate.attempt_id.trim()
+        ? activeSessionUpdate.attempt_id.trim()
+        : typeof storedSession?.attempt_id === "string" && storedSession.attempt_id.trim()
+        ? storedSession.attempt_id.trim()
+        : "";
+    if (resolvedQuizMode === "past_exam") {
+      if (!Number.isInteger(resolvedRound) || resolvedRound < 1) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "INVALID_PAST_ROUND",
+          reason: "공식 기출 회차 번호(exam_round)가 누락되었거나 올바르지 않습니다.",
+        };
+      }
+      if (!resolvedAttemptId) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "MISSING_ATTEMPT_ID",
+          reason: "공식 기출 응시 식별자(attempt_id)가 누락되어 채점을 중단했습니다.",
+        };
+      }
+      if (storedSession) {
+        if (
+          storedSession.quiz_mode !== "past_exam" ||
+          Number(storedSession.exam_round) !== resolvedRound ||
+          String(storedSession.attempt_id || "").trim() !== resolvedAttemptId
+        ) {
+          safeAbort(tx);
+          return {
+            status: "conflict",
+            code: "PAST_SESSION_METADATA_MISMATCH",
+            reason: "저장된 공식 기출 세션의 모드·회차·응시 ID가 요청과 불일치하여 채점을 중단했습니다.",
+            session: storedSession,
+          };
+        }
+      }
+      const existingRoundRec = pastRecRow?.value?.[examId]?.[String(resolvedRound)];
+      if (Array.isArray(existingRoundRec?.completed_attempt_ids) && existingRoundRec.completed_attempt_ids.includes(resolvedAttemptId)) {
+        safeAbort(tx);
+        return {
+          status: "duplicate",
+          code: "PAST_ATTEMPT_ALREADY_RECORDED",
+          hasCompletedSession: Boolean(storedSession?.mock_submitted),
+          session: storedSession,
+          ...(storedSession?.mock_summary || {}),
+          results: storedSession?.results || {},
+        };
+      }
+    } else if (storedSession && storedSession.quiz_mode === "past_exam") {
+      safeAbort(tx);
+      return {
+        status: "conflict",
+        code: "SESSION_MODE_MISMATCH",
+        reason: "저장된 공식 기출 세션에 일반 모의고사 채점 요청이 들어와 중단했습니다.",
+        session: storedSession,
       };
     }
 
@@ -1700,6 +1781,34 @@ export async function recordMockSubmissionBulkAtomic({
       existingProgMap.set(qid, existingProgress || null);
     }
 
+    // Mode-specific authoritative question integrity check BEFORE any writes (APP-D01, APP-D06)
+    if (resolvedQuizMode === "past_exam") {
+      const pastCheck = validateOfficialPastSessionQuestions(loadedQuestions, {
+        examId,
+        examRound: resolvedRound,
+        pointMap,
+        activePackIds,
+      });
+      if (!pastCheck.ok) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: pastCheck.code,
+          reason: `${pastCheck.reason} 채점을 중단하고 답안을 보존했습니다.`,
+        };
+      }
+    } else if (resolvedQuizMode === "mock") {
+      const leakedPast = loadedQuestions.find((q) => q.source_type === "official_past");
+      if (leakedPast) {
+        safeAbort(tx);
+        return {
+          status: "blocked",
+          code: "SELF_MOCK_FORBIDS_OFFICIAL_PAST",
+          reason: `자체 제작 실전 모의고사에 공식 기출 문항(${leakedPast.id})이 포함되어 채점을 중단했습니다.`,
+        };
+      }
+    }
+
     if (examId === "ca1-written") {
       const subjCheck = validateCa1SubjectDistribution(loadedQuestions);
       if (!subjCheck.ok) {
@@ -1722,8 +1831,45 @@ export async function recordMockSubmissionBulkAtomic({
     }
 
     // Phase 2: Index-aligned authoritative grading & atomic writes
-    const graded = gradeRealisticMockExam(loadedQuestions, pointMap, mockAnswers, examId);
+    const graded = gradeRealisticMockExam(loadedQuestions, pointMap, mockAnswers, examId, resolvedQuizMode);
     const bulkResults = graded.results;
+
+    // Pre-compute official past-exam record merge BEFORE any store writes so duplicate attempt_id aborts 100% atomically (APP-D02)
+    let nextPastRecordsPayload = null;
+    if (resolvedQuizMode === "past_exam") {
+      const wrongQids = loadedQuestions
+        .filter((q, i) => bulkResults[i]?.result !== "correct")
+        .map((q) => q.id);
+      const authoritativeDate =
+        loadedQuestions.find((q) => typeof q.past_exam?.exam_date === "string" && q.past_exam.exam_date.trim())?.past_exam?.exam_date ||
+        examDate ||
+        activeSessionUpdate?.exam_date ||
+        storedSession?.exam_date ||
+        null;
+      const merged = mergePastExamRecord(pastRecRow?.value || {}, {
+        examId,
+        examRound: resolvedRound,
+        examDate: authoritativeDate,
+        attemptId: resolvedAttemptId,
+        score: graded.score,
+        grade: graded.grade || null,
+        submittedAt: nowIso,
+        wrongQuestionIds: wrongQids,
+      });
+      if (merged.duplicate) {
+        safeAbort(tx);
+        return {
+          status: "duplicate",
+          code: "PAST_ATTEMPT_ALREADY_RECORDED",
+          hasCompletedSession: Boolean(storedSession?.mock_submitted),
+          session: storedSession,
+          ...(storedSession?.mock_summary || {}),
+          results: storedSession?.results || {},
+        };
+      }
+      nextPastRecordsPayload = merged.records;
+    }
+
     let addedLogs = 0;
 
     for (let idx = 0; idx < loadedQuestions.length; idx++) {
@@ -1828,6 +1974,15 @@ export async function recordMockSubmissionBulkAtomic({
       value: committedSession,
       updated_at: nowIso,
     });
+
+    // Atomically record official past-exam round score ONLY for quiz_mode === "past_exam" (R80-D29 §4-1, §4-2, APP-D02)
+    if (resolvedQuizMode === "past_exam" && nextPastRecordsPayload) {
+      setStore.put({
+        key: "past_exam_records",
+        value: nextPastRecordsPayload,
+        updated_at: nowIso,
+      });
+    }
 
     const prevBackupMeta = backupRow?.value || { last_backup_at: null, answers_since_backup: 0 };
     setStore.put({
@@ -2008,7 +2163,14 @@ export async function restoreBackupAtomic(backupPayload) {
     let detachedSessionReason = null;
     if (backupPayload.active_session) {
       const questionsMap = new Map(existingQuestions.map((q) => [q.id, q]));
-      const assessment = assessActiveSessionRestore(backupPayload.active_session, { questionsMap });
+      const activePackIds = getActivePackIdsForExam(
+        { packs: existingPacks },
+        backupPayload.active_session.exam_id
+      );
+      const assessment = assessActiveSessionRestore(backupPayload.active_session, {
+        questionsMap,
+        activePackIds,
+      });
       if (assessment.status === "invalid") {
         safeAbort(tx);
         throw new Error(`복원 사전 검증 실패 (기존 데이터 보존됨): ${assessment.error}`);
@@ -2105,6 +2267,14 @@ export async function restoreBackupAtomic(backupPayload) {
     if (backupPayload.concept_state !== undefined) {
       setStore.put({ key: "concept_state", value: backupPayload.concept_state, updated_at: nowIso });
     }
+    setStore.put({
+      key: "past_exam_records",
+      value:
+        backupPayload.past_exam_records && typeof backupPayload.past_exam_records === "object"
+          ? backupPayload.past_exam_records
+          : {},
+      updated_at: nowIso,
+    });
 
     setStore.put({
       key: "tombstone_meta",

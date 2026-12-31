@@ -35,6 +35,36 @@ export function isValidFiveChoiceMcq(q) {
   return ids.has(q.answer?.correct_choice_id);
 }
 
+const CANONICAL_FIVE_CHOICE_IDS = ["A", "B", "C", "D", "E"];
+
+/**
+ * Checks that a 5-choice MCQ has exact canonical choice IDs A, B, C, D, E in ascending order (APP-D06).
+ */
+export function hasCanonicalFiveChoiceOrder(q) {
+  if (!isValidFiveChoiceMcq(q)) return false;
+  const choices = q.choices;
+  for (let i = 0; i < CANONICAL_FIVE_CHOICE_IDS.length; i++) {
+    if (choices[i]?.id !== CANONICAL_FIVE_CHOICE_IDS[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns choices in canonical A..E ID order for official_past questions on ALL paths (APP-D06),
+ * while preserving original array order for non-official questions.
+ */
+export function getOrderedChoicesForQuestion(q) {
+  const choices = Array.isArray(q?.choices) ? [...q.choices] : [];
+  if (q?.source_type !== "official_past") return choices;
+  return choices.sort((a, b) => {
+    const ia = CANONICAL_FIVE_CHOICE_IDS.indexOf(a?.id);
+    const ib = CANONICAL_FIVE_CHOICE_IDS.indexOf(b?.id);
+    const ra = ia === -1 ? 99 : ia;
+    const rb = ib === -1 ? 99 : ib;
+    return ra - rb;
+  });
+}
+
 /**
  * Validates that a question is a genuine 4-choice MCQ with 4 distinct non-empty choices
  * and a valid correct_choice_id matching one of the choices (for CA1 Written 60Q Mock Exam).
@@ -210,12 +240,120 @@ export function normalizeSessionVersion(v) {
 }
 
 /**
+ * Returns true for bulk-graded exam modes ("mock" custom mock exam OR "past_exam" official round exam).
+ */
+export function isBulkQuizMode(quizMode) {
+  return quizMode === "mock" || quizMode === "past_exam";
+}
+
+/**
+ * Validates official past-exam per-question point map (R80-D28, D29).
+ * Unlike custom mock exams (fixed 10/30/10 distribution), official KH-Advanced rounds
+ * use actual KCCI per-question points (each integer in {1, 2, 3}, exact 50Q, exact sum 100pt).
+ */
+export function validatePastExamPointMap(questionIds, pointMap, examId = "kh-advanced") {
+  if (!Array.isArray(questionIds) || questionIds.length === 0) {
+    return { ok: false, code: "EMPTY_SESSION", reason: "문항 목록이 비어 있습니다." };
+  }
+  if (!pointMap || typeof pointMap !== "object" || Array.isArray(pointMap)) {
+    return { ok: false, code: "INVALID_POINTS", reason: "공식 기출 배점 맵(point_map)은 객체여야 합니다." };
+  }
+  const idSet = new Set(questionIds);
+  for (const qid of Object.keys(pointMap)) {
+    if (!idSet.has(qid)) {
+      return { ok: false, code: "INVALID_POINTS", reason: `세션 외 문항 ID('${qid}')가 배점 맵에 포함되어 있습니다.` };
+    }
+  }
+  if (examId === "kh-advanced") {
+    if (questionIds.length !== KH_MOCK_EXAM_CONFIG.totalQuestions) {
+      return {
+        ok: false,
+        code: "INVALID_PAST_EXAM_COUNT",
+        reason: `한능검 심화 공식 기출 실전 풀이는 정확히 ${KH_MOCK_EXAM_CONFIG.totalQuestions}문항이어야 합니다 (현재 ${questionIds.length}문항).`,
+      };
+    }
+    const breakdown = { 1: 0, 2: 0, 3: 0 };
+    let totalPoints = 0;
+    for (const qid of questionIds) {
+      const pt = pointMap[qid];
+      if (!Number.isInteger(pt) || (pt !== 1 && pt !== 2 && pt !== 3)) {
+        return {
+          ok: false,
+          code: "INVALID_POINTS",
+          reason: `공식 기출 문항(${qid})의 배점(${pt})이 허용 범위(1·2·3점)를 벗어납니다.`,
+        };
+      }
+      breakdown[pt]++;
+      totalPoints += pt;
+    }
+    if (totalPoints !== KH_MOCK_EXAM_CONFIG.totalPoints) {
+      return {
+        ok: false,
+        code: "INVALID_POINT_SUM",
+        reason: `공식 기출 50문항 배점 합계는 정확히 ${KH_MOCK_EXAM_CONFIG.totalPoints}점이어야 합니다 (현재 ${totalPoints}점).`,
+      };
+    }
+    return { ok: true, totalPoints, breakdown };
+  }
+  return validateMockPointMap(questionIds, pointMap, examId);
+}
+
+/**
+ * Pure immutable reducer updating settings.past_exam_records upon official past-exam bulk submit (R80-D29).
+ * Enforces attempt_id idempotency: if attemptId is already in completed_attempt_ids, returns { duplicate: true }.
+ */
+export function mergePastExamRecord(existingRecords, {
+  examId,
+  examRound,
+  examDate = null,
+  attemptId,
+  score,
+  grade,
+  submittedAt,
+  wrongQuestionIds = [],
+}) {
+  const base = existingRecords && typeof existingRecords === "object" && !Array.isArray(existingRecords)
+    ? structuredClone(existingRecords)
+    : {};
+  const eid = String(examId || "kh-advanced");
+  const rKey = String(Number(examRound));
+  if (!base[eid] || typeof base[eid] !== "object" || Array.isArray(base[eid])) {
+    base[eid] = {};
+  }
+  const prev = base[eid][rKey] && typeof base[eid][rKey] === "object" ? base[eid][rKey] : null;
+  const prevIds = Array.isArray(prev?.completed_attempt_ids) ? [...prev.completed_attempt_ids] : [];
+  if (attemptId && prevIds.includes(attemptId)) {
+    return { duplicate: true, records: base, record: prev };
+  }
+  if (attemptId) prevIds.push(attemptId);
+
+  const numScore = Number(score || 0);
+  const prevBest = prev && Number.isFinite(Number(prev.best_score)) ? Number(prev.best_score) : -1;
+  const isNewBest = numScore >= prevBest;
+  const nextRecord = {
+    exam_round: Number(examRound),
+    exam_date: examDate || prev?.exam_date || null,
+    best_score: isNewBest ? numScore : prevBest,
+    best_grade: isNewBest ? (grade || null) : (prev?.best_grade || null),
+    latest_score: numScore,
+    latest_grade: grade || null,
+    latest_attempt_id: attemptId || null,
+    latest_submitted_at: submittedAt || null,
+    attempt_count: Number(prev?.attempt_count || 0) + 1,
+    completed_attempt_ids: prevIds,
+    latest_wrong_question_ids: Array.isArray(wrongQuestionIds) ? [...wrongQuestionIds] : [],
+  };
+  base[eid][rKey] = nextRecord;
+  return { duplicate: false, records: base, record: nextRecord };
+}
+
+/**
  * Pure helper to determine whether a stored session is still unfinished (active work in progress).
  */
 export function isStoredSessionUnfinished(session) {
   if (!session || typeof session !== "object") return false;
   if (!Array.isArray(session.question_ids) || session.question_ids.length === 0) return false;
-  if (session.quiz_mode === "mock") {
+  if (isBulkQuizMode(session.quiz_mode)) {
     return session.mock_submitted !== true;
   }
   const gradedCount = Object.keys(session.results || {}).length;
@@ -364,11 +502,11 @@ export function evaluateSessionMutationTxState({
       session: storedSession,
     };
   }
-  if (!allowOverwriteSubmitted && storedSession.quiz_mode === "mock" && storedSession.mock_submitted === true) {
+  if (!allowOverwriteSubmitted && isBulkQuizMode(storedSession.quiz_mode) && storedSession.mock_submitted === true) {
     return {
       action: "conflict",
       code: "SESSION_ALREADY_SUBMITTED",
-      reason: "다른 탭에서 이미 모의고사 채점이 완료되었습니다. 최신 결과를 불러옵니다.",
+      reason: "다른 탭에서 이미 일괄 채점이 완료되었습니다. 최신 결과를 불러옵니다.",
       session: storedSession,
     };
   }
@@ -662,7 +800,7 @@ export function resolveQuizResumeTarget({ localQuiz, storedSession, hasPendingSa
 
   const sameVer = sameId && storedVer === localVer;
   const submittedElsewhere = Boolean(
-    storedSession && storedSession.quiz_mode === "mock" && storedSession.mock_submitted === true
+    storedSession && isBulkQuizMode(storedSession.quiz_mode) && storedSession.mock_submitted === true
   );
 
   if (sameId && sameVer && !submittedElsewhere) {
@@ -1023,12 +1161,15 @@ export function buildRealisticMockExam(eligibleQuestions, options = {}) {
   const isKhStrict = examId === "kh-advanced" && targetCount === KH_MOCK_EXAM_CONFIG.totalQuestions;
   const isCa1Strict = examId === "ca1-written" && targetCount === CA1_MOCK_EXAM_CONFIG.totalQuestions;
 
-  // Deduplicate input pool by question ID and enforce valid MCQ choice count per certification
+  // Deduplicate input pool by question ID, enforce valid MCQ choice count,
+  // and strictly exclude official_past from self-made custom mock exams (R80-D28 §3-4).
+  const excludeOfficialPast = options.excludeOfficialPast !== false;
   const seenPoolIds = new Set();
   const pool = [];
   for (const q of eligibleQuestions || []) {
     if (!q || !q.id || seenPoolIds.has(q.id)) continue;
     if (examId && q.exam_id !== examId) continue;
+    if (excludeOfficialPast && q.source_type === "official_past") continue;
     if (isKhStrict && !isValidFiveChoiceMcq(q)) continue;
     if (isCa1Strict && !isValidFourChoiceMcq(q)) continue;
     seenPoolIds.add(q.id);
@@ -1265,7 +1406,13 @@ export function buildRealisticMockExam(eligibleQuestions, options = {}) {
  * Strictly requires 50 questions, valid point distribution (1/2/3pt × 10/30/10 = 100pt),
  * and valid existing choice IDs (rejecting invalid tokens like "Z" while allowing null unanswered) (Codex §150 #5, §152 #3).
  */
-export function gradeRealisticMockExam(questions, pointMap = {}, mockAnswers = {}, examId = "kh-advanced") {
+export function gradeRealisticMockExam(
+  questions,
+  pointMap = {},
+  mockAnswers = {},
+  examId = "kh-advanced",
+  quizMode = "mock"
+) {
   const results = {};
   let correctCount = 0;
   let wrongCount = 0;
@@ -1279,11 +1426,18 @@ export function gradeRealisticMockExam(questions, pointMap = {}, mockAnswers = {
       (examId === "ca1-written" && questions.length === CA1_MOCK_EXAM_CONFIG.totalQuestions)) &&
     hasExplicitPoints
   ) {
-    const ptCheck = validateMockPointMap(
-      questions.map((q) => q.id),
-      pointMap,
-      examId
-    );
+    const ptCheck =
+      quizMode === "past_exam"
+        ? validatePastExamPointMap(
+            questions.map((q) => q.id),
+            pointMap,
+            examId
+          )
+        : validateMockPointMap(
+            questions.map((q) => q.id),
+            pointMap,
+            examId
+          );
     if (!ptCheck.ok) {
       throw Object.assign(new Error(ptCheck.reason), { code: ptCheck.code });
     }
@@ -1459,10 +1613,10 @@ export function resolveQuizNextBoundaryAction({
   if (currentBlocked) {
     return "blocked_exit";
   }
-  if (quizMode === "mock" && !mockSubmitted) {
+  if (isBulkQuizMode(quizMode) && !mockSubmitted) {
     return "bulk_mock_submit";
   }
-  if (quizMode !== "mock") {
+  if (!isBulkQuizMode(quizMode)) {
     return "instant_finish_check";
   }
   return "finish_session";

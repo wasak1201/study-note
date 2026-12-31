@@ -15,6 +15,7 @@ import {
   makeMediaKey,
   makePassageKey,
   msUntilNextKstMidnight,
+  renderSafeUnderlineHtml,
 } from "../app/js/constants.js";
 import {
   checkQuestionEligibility,
@@ -51,16 +52,21 @@ import {
   evaluateSessionStartTxState,
   executeRestoreCommitFlow,
   getActiveSessionPrintSignature,
+  getOrderedChoicesForQuestion,
   gradeRealisticMockExam,
+  hasCanonicalFiveChoiceOrder,
+  isBulkQuizMode,
   isValidAnswerTokenForQuestion,
   isValidFiveChoiceMcq,
   isValidFourChoiceMcq,
+  mergePastExamRecord,
   normalizeSessionVersion,
   recoverQuizSaveFromTransientError,
   resolveQuizNextBoundaryAction,
   resolveQuizResumeTarget,
   validateCa1SubjectDistribution,
   validateMockPointMap,
+  validatePastExamPointMap,
 } from "../app/js/mock_exam.js";
 import { validatePackTypeAndContents } from "../app/js/db.js";
 import {
@@ -73,8 +79,13 @@ import {
 } from "../app/js/backup.js";
 import { renderMathBlockHtml } from "../app/js/math_renderer.js";
 import {
+  buildOfficialPastRoundCatalog,
+  filterSubjectQuizPool,
   groupPastQuestionsByRound,
+  isOfficialPastPackQuestion,
+  splitPastExamMedia,
   validateAndBuildPastQuestion,
+  validateOfficialPastSessionQuestions,
 } from "../app/js/past_exam.js";
 import {
   buildVerifiedConceptCatalog,
@@ -1122,7 +1133,7 @@ test("v1.5.0 Canonical 9-Part ordering, active pack filtering, and scoped statis
   assert.equal(stats.accuracy, null);
   assert.equal(stats.unitStats.length, 9);
   assert.equal(stats.unitStats[0].title, "Part 01. 선사 시대와 초기 국가");
-  assert.equal(stats.unitStats[8].title, "Part 09. 주제 특강 5종");
+  assert.equal(stats.unitStats[8].title, "Part 09. 주제 특강");
 });
 
 test("v1.5.0 Realistic 50-question KH-Advanced Mock Exam blueprint, 100-point scoring, grades, and fallback", () => {
@@ -3437,6 +3448,544 @@ test("33. v1.6.3 Regressions: Cert Switch History Rewind, Tier-1 Dynamic Cert Ba
   assert.match(appSrc, /id="btn-sub-next"/);
   assert.match(cssSrc, /\.chapter-sub-grid\s*\{/);
 
-  // 4. Service Worker cache version bumped to v1.6.3
-  assert.match(swSrc, /v1\.6\.3-/);
+  // 4. Service Worker cache version bumped (v1.6.3 -> v1.7.0+)
+  assert.match(swSrc, /v1\.(6\.3|7\.0)-/);
+});
+
+test("34. v1.7.0 Phase 2 Regressions: Official Past Round Exam, HP vs UPH Policy, Subject Filter, Attempt Idempotency, Spoiler Shield & Backup Compatibility", async () => {
+  const makeOfficialPastQ = (round, num, pt, unitId = "kh_goryeo", packId = `kh-past-r${String(round).padStart(3, "0")}`) => ({
+    id: `HP-${String(round).padStart(3, "0")}${String(num).padStart(3, "0")}`,
+    revision: 1,
+    exam_id: "kh-advanced",
+    unit_id: unitId,
+    question_type: "mcq",
+    source_type: "official_past",
+    status: "verified",
+    _pack_id: packId,
+    _pack_version: "1.0.0",
+    past_exam: {
+      exam_round: round,
+      question_number: num,
+      exam_level: "심화",
+      exam_date: round === 80 ? "2026-10-17" : "2026-11-28",
+      points: pt,
+    },
+    stem: `제${round}회 ${num}번 밑줄 그은 <u>이 왕</u>의 업적은?`,
+    stimulus_box: "<u>왕</u>이 노비안검법을 시행하였다.",
+    choices: [
+      { id: "A", text: "선지 1" },
+      { id: "B", text: "선지 2" },
+      { id: "C", text: "선지 3" },
+      { id: "D", text: "선지 4" },
+      { id: "E", text: "선지 5" },
+    ],
+    answer: { grading_mode: "auto_mcq", correct_choice_id: "A" },
+    explanation: { core: "광종의 업적", concept_ids: ["KH-P03-C10-S02"] },
+    references: [{ ref_id: "R1", org: "국사편찬위원회", doc_title: "기출", rights_status: "verified_license", fact_check_level: "confirmed" }],
+    validity: { standard_version: "KH-ADV-2026", law_expiry_type: "no_expiry", review_due_date: "2027-12-31" },
+    verification: { human_checked: true, approved_at: "2026-12-31T00:00:00+09:00" },
+  });
+
+  const makeManualUphQ = (round, num, unitId = "kh_goryeo") => ({
+    ...makeOfficialPastQ(round, num, 2, unitId, "user-past-kh-advanced"),
+    id: `UPH-${String(round).padStart(3, "0")}${String(num).padStart(3, "0")}`,
+  });
+
+  // 1. Official Round 80 complete (50 HP, non-10/30/10 real KCCI points summing to 100: 1×1pt + 48×2pt + 1×3pt = 100)
+  //    + duplicate UPH on Q01 -> MUST run strictly on 50 HP while preserving UPH
+  const r80Questions = [];
+  for (let n = 1; n <= 50; n++) {
+    const pt = n === 1 ? 1 : n === 50 ? 3 : 2;
+    const uid = KH_CANONICAL_PARTS[(n - 1) % 9].unit_id;
+    r80Questions.push(makeOfficialPastQ(80, n, pt, uid));
+  }
+  const r80DupUph = makeManualUphQ(80, 1, "kh_prehistory");
+
+  // 2. Partial Round 81: 49 HP (missing Q50) + 1 manual UPH on Q50 -> MUST BLOCK full official exam!
+  const r81Questions = [];
+  for (let n = 1; n <= 49; n++) {
+    r81Questions.push(makeOfficialPastQ(81, n, 2, "kh_ancient"));
+  }
+  const r81ManualFill = makeManualUphQ(81, 50, "kh_ancient");
+
+  const snap = {
+    questions: [...r80Questions, r80DupUph, ...r81Questions, r81ManualFill],
+    progressMap: new Map(),
+    tombstoneKeys: new Set(),
+    passageMap: new Map(),
+    mediaKeys: new Set(),
+    tombstoneMeta: { generation: 0, pc_confirmed: true, by_exam: {} },
+    targetStandardsByExam: { "kh-advanced": "KH-ADV-2026" },
+    settings: { past_exam_records: {} },
+  };
+
+  assert.equal(isOfficialPastPackQuestion(r80Questions[0], "kh-advanced"), true);
+  assert.equal(isOfficialPastPackQuestion(r80DupUph, "kh-advanced"), false);
+
+  const catalog = buildOfficialPastRoundCatalog(snap, "kh-advanced", "2026-12-31");
+  assert.equal(catalog.length, 2);
+  // Newest round first (81 -> 80)
+  assert.equal(catalog[0].examRound, 81);
+  assert.equal(catalog[1].examRound, 80);
+
+  // R81 (49 HP + 1 UPH) MUST BE BLOCKED from full official exam
+  assert.equal(catalog[0].canStartOfficialExam, false);
+  assert.match(catalog[0].blockReason, /49\/50/);
+  assert.equal(catalog[0].manualCount, 1);
+
+  // R80 (50 HP + duplicate UPH) MUST SUCCEED on strictly 50 HP
+  assert.equal(catalog[1].canStartOfficialExam, true);
+  assert.equal(catalog[1].officialQuestions.length, 50);
+  assert.equal(catalog[1].officialQuestions[0].id, "HP-080001");
+  assert.equal(catalog[1].officialQuestions[49].id, "HP-080050");
+  assert.equal(catalog[1].manualCount, 1);
+
+  // 3. validatePastExamPointMap accepts real KCCI 1/2/3 distribution summing to 100 and rejects != 100
+  const r80Ids = r80Questions.map((q) => q.id);
+  const r80PtMap = Object.fromEntries(r80Questions.map((q) => [q.id, q.past_exam.points]));
+  assert.equal(validatePastExamPointMap(r80Ids, r80PtMap, "kh-advanced").ok, true);
+  assert.equal(validatePastExamPointMap(r80Ids, { ...r80PtMap, "HP-080001": 2 }, "kh-advanced").ok, false);
+  assert.equal(validatePastExamPointMap(r80Ids, { ...r80PtMap, "HP-080001": 4 }, "kh-advanced").ok, false);
+
+  // 4. Subject Quiz Pool filters: all / self / official_past + multi-round + HP/UPH dedup + 0-question case
+  const selfQs = [
+    { ...makeOfficialPastQ(80, 1, 2, "kh_goryeo", "kh-advanced-final"), id: "H-000001", source_type: "original_theory", past_exam: null },
+    { ...makeOfficialPastQ(80, 2, 2, "kh_joseon_late", "kh-advanced-final"), id: "H-000002", source_type: "original_theory", past_exam: null },
+  ];
+  const combinedEligible = [...selfQs, ...r80Questions, r80DupUph, ...r81Questions, r81ManualFill];
+  // Duplicate UPH on R80 Q01 is deduped out, while non-duplicate UPH on R81 Q50 remains in practice pool
+  assert.equal(filterSubjectQuizPool(combinedEligible, { examId: "kh-advanced", sourceFilter: "self" }).length, 2);
+  assert.equal(filterSubjectQuizPool(combinedEligible, { examId: "kh-advanced", sourceFilter: "official_past" }).length, 100);
+  assert.equal(
+    filterSubjectQuizPool(combinedEligible, { examId: "kh-advanced", sourceFilter: "official_past", selectedRounds: [80] }).length,
+    50
+  );
+  assert.equal(
+    filterSubjectQuizPool(combinedEligible, { examId: "kh-advanced", sourceFilter: "all", selectedRounds: [80] }).length,
+    52
+  );
+  assert.equal(
+    filterSubjectQuizPool(combinedEligible, { examId: "kh-advanced", sourceFilter: "official_past", selectedRounds: [81], selectedUnitId: "kh_modern_open" }).length,
+    0
+  );
+
+  // 5. Existing Realistic Mock Exam strictly excludes official_past questions (R80-D28 §3-4)
+  const mockAttemptOnPastOnly = buildRealisticMockExam(r80Questions, { examId: "kh-advanced" });
+  assert.equal(mockAttemptOnPastOnly.ok, false);
+  assert.equal(mockAttemptOnPastOnly.available, 0);
+
+  // 6. Grade cutoffs: 59 / 60 / 69 / 70 / 79 / 80 / 100
+  assert.equal(evaluateKhGrade(59).grade, "불합격");
+  assert.equal(evaluateKhGrade(60).grade, "3급");
+  assert.equal(evaluateKhGrade(69).grade, "3급");
+  assert.equal(evaluateKhGrade(70).grade, "2급");
+  assert.equal(evaluateKhGrade(79).grade, "2급");
+  assert.equal(evaluateKhGrade(80).grade, "1급");
+  assert.equal(evaluateKhGrade(100).grade, "1급");
+
+  // 7. mergePastExamRecord tracks best/latest/attempts AND blocks duplicate attempt_id
+  const m1 = mergePastExamRecord({}, {
+    examId: "kh-advanced",
+    examRound: 80,
+    examDate: "2026-10-17",
+    attemptId: "att-1",
+    score: 74,
+    grade: "2급",
+    submittedAt: "2026-12-31T08:00:00+09:00",
+    wrongQuestionIds: ["HP-080016"],
+  });
+  assert.equal(m1.duplicate, false);
+  assert.equal(m1.record.best_score, 74);
+  assert.equal(m1.record.attempt_count, 1);
+
+  const mDup = mergePastExamRecord(m1.records, {
+    examId: "kh-advanced",
+    examRound: 80,
+    attemptId: "att-1",
+    score: 90,
+    grade: "1급",
+    submittedAt: "2026-12-31T08:01:00+09:00",
+  });
+  assert.equal(mDup.duplicate, true);
+  assert.equal(mDup.record.attempt_count, 1);
+
+  const m2 = mergePastExamRecord(m1.records, {
+    examId: "kh-advanced",
+    examRound: 80,
+    attemptId: "att-2",
+    score: 86,
+    grade: "1급",
+    submittedAt: "2026-12-31T08:10:00+09:00",
+    wrongQuestionIds: [],
+  });
+  assert.equal(m2.duplicate, false);
+  assert.equal(m2.record.best_score, 86);
+  assert.equal(m2.record.best_grade, "1급");
+  assert.equal(m2.record.attempt_count, 2);
+
+  // 8. Spoiler masking for unsubmitted past_exam + Safe <u> XSS guard + Photo-choice media split
+  assert.equal(isBulkQuizMode("past_exam"), true);
+  const maskedOpen = getMaskedActiveMockQuestionIds({
+    settings: { active_session: { quiz_mode: "past_exam", mock_submitted: false, question_ids: ["HP-080001"] } },
+  });
+  assert.equal(maskedOpen.has("HP-080001"), true);
+  const maskedDone = getMaskedActiveMockQuestionIds({
+    settings: { active_session: { quiz_mode: "past_exam", mock_submitted: true, question_ids: ["HP-080001"] } },
+  });
+  assert.equal(maskedDone.size, 0);
+
+  const safeU = renderSafeUnderlineHtml(`<u>왕</u> <u onclick="alert(1)">bad</u> <script>x()</script>`);
+  assert.ok(safeU.includes("<u>왕</u>"));
+  assert.ok(!safeU.includes("<script>"));
+  assert.ok(!safeU.includes("<u onclick"));
+
+  const splitRes = splitPastExamMedia([
+    { path: "assets/kh_past_080_q03_01.png", alt: "제80회 3번 제시 자료" },
+    { path: "assets/kh_past_080_q03_02.png", alt: "제80회 3번 선택지 사진" },
+  ]);
+  assert.equal(splitRes.stimulusMedia.length, 1);
+  assert.equal(splitRes.choiceGridMedia.length, 1);
+
+  // 9. Backup compatibility: v1.7.0 backup with past_exam_records + submitted past_exam active_session validates cleanly,
+  //    AND tampered past_exam_records is rejected!
+  const ansAllA = Object.fromEntries(r80Questions.map((_, i) => [i, "A"]));
+  const gradedR80 = gradeRealisticMockExam(r80Questions, r80PtMap, ansAllA, "kh-advanced", "past_exam");
+  const pastSess = {
+    session_id: "PAST-SESS-80",
+    session_version: 2,
+    quiz_mode: "past_exam",
+    exam_id: "kh-advanced",
+    exam_round: 80,
+    attempt_id: "att-2",
+    question_ids: r80Ids,
+    question_revisions: Object.fromEntries(r80Ids.map((id) => [id, 1])),
+    point_map: r80PtMap,
+    total_points: 100,
+    current_index: 0,
+    mock_answers: ansAllA,
+    mock_submitted: true,
+    results: gradedR80.results,
+    mock_summary: buildMockSummaryFromGraded(gradedR80),
+  };
+  const qMapR80 = new Map(r80Questions.map((q) => [q.id, q]));
+  assert.equal(assessActiveSessionRestore(pastSess, { questionsMap: qMapR80 }).status, "ok");
+
+  const snapForBackup = {
+    packs: [{ pack_id: "kh-past-r080", pack_version: "1.0.0", title: "제80회 공식 기출" }],
+    questions: r80Questions,
+    tombstones: [],
+    tombstoneMeta: { generation: 0, by_exam: {} },
+    progressList: [],
+    logs: [],
+    settings: {
+      ui_prefs: { fontScale: 2, theme: "light", selectedExam: "kh-advanced" },
+      active_session: pastSess,
+      past_exam_records: m2.records,
+    },
+  };
+  const backupObj = await buildBackupJson(snapForBackup);
+  const vRes = await validateBackupPayload(JSON.stringify(backupObj), snapForBackup);
+  assert.equal(vRes.valid, true, vRes.error || "");
+
+  // Tampered past_exam_records score (>100) MUST fail validation
+  const badBackup = structuredClone(backupObj);
+  badBackup.past_exam_records["kh-advanced"]["80"].best_score = 105;
+  const badRes = await validateBackupPayload(JSON.stringify(badBackup), snapForBackup);
+  assert.equal(badRes.valid, false);
+
+  // 10. Heritage 2-column card grid CSS & v1.7.0 SW version check
+  const cssSrc = fs.readFileSync(path.join(ROOT, "app/styles/main.css"), "utf-8");
+  const swSrc = fs.readFileSync(path.join(ROOT, "app/sw.js"), "utf-8");
+  assert.match(cssSrc, /\.heritage-media-grid\s*\{/);
+  assert.match(cssSrc, /\.past-round-card\s*\{/);
+  assert.match(swSrc, /v1\.7\.0-/);
+});
+
+test("35. v1.7.0 Codex APP-D01~D10 Regressions: Past Session Integrity, Attempt ID, Records Validation, Active Pack Parity, Choice Order & Spoiler Shields", async () => {
+  const makeHpQ = (round, num, pt, opts = {}) => ({
+    id: `HP-${String(round).padStart(3, "0")}${String(num).padStart(3, "0")}`,
+    revision: 1,
+    exam_id: "kh-advanced",
+    unit_id: KH_CANONICAL_PARTS[(num - 1) % 9].unit_id,
+    question_type: "mcq",
+    source_type: "official_past",
+    status: "verified",
+    _pack_id: opts.packId || `kh-past-r${String(round).padStart(3, "0")}`,
+    _pack_version: "1.0.0",
+    past_exam: {
+      exam_round: round,
+      question_number: num,
+      exam_level: "심화",
+      exam_date: opts.examDate || "2026-10-17",
+      points: pt,
+    },
+    stem: `제${round}회 ${num}번 <u>밑줄</u> 발문`,
+    stimulus_box: "<u>사료</u> 본문",
+    choices: opts.choices || [
+      { id: "A", text: "1" },
+      { id: "B", text: "2" },
+      { id: "C", text: "3" },
+      { id: "D", text: "4" },
+      { id: "E", text: "5" },
+    ],
+    answer: { grading_mode: "auto_mcq", correct_choice_id: "A" },
+    explanation: { core: "해설", concept_ids: ["KH-P03-C10-S02"] },
+    references: [{ ref_id: "R1", org: "국사편찬위원회", doc_title: "기출", rights_status: "verified_license", fact_check_level: "confirmed" }],
+    validity: { standard_version: "KH-ADV-2026", law_expiry_type: "no_expiry", review_due_date: "2027-12-31" },
+    verification: { human_checked: true, approved_at: "2026-12-31T00:00:00+09:00" },
+  });
+
+  const r80 = Array.from({ length: 50 }, (_, i) => makeHpQ(80, i + 1, i === 0 ? 1 : i === 49 ? 3 : 2));
+  const r80Ids = r80.map((q) => q.id);
+  const r80Revs = Object.fromEntries(r80Ids.map((id) => [id, 1]));
+  const r80Pts = Object.fromEntries(r80.map((q) => [q.id, q.past_exam.points]));
+  const qMap = new Map(r80.map((q) => [q.id, q]));
+  const activeSet = new Set(["kh-past-r080"]);
+
+  const baseUnsubmittedPast = {
+    session_id: "S-R80",
+    session_version: 1,
+    quiz_mode: "past_exam",
+    exam_id: "kh-advanced",
+    exam_round: 80,
+    attempt_id: "att-r80-1",
+    question_ids: r80Ids,
+    question_revisions: r80Revs,
+    point_map: r80Pts,
+    total_points: 100,
+    current_index: 0,
+    mock_answers: {},
+    mock_submitted: false,
+    results: {},
+    mock_summary: null,
+  };
+
+  // Positive control passes
+  assert.equal(
+    assessActiveSessionRestore(baseUnsubmittedPast, { questionsMap: qMap, activePackIds: activeSet }).status,
+    "ok"
+  );
+  assert.equal(
+    validateOfficialPastSessionQuestions(r80, { examId: "kh-advanced", examRound: 80, pointMap: r80Pts, activePackIds: activeSet }).ok,
+    true
+  );
+
+  // APP-D01 (1): Round tampered 80 -> 81 MUST be rejected
+  assert.equal(
+    assessActiveSessionRestore({ ...baseUnsubmittedPast, exam_round: 81 }, { questionsMap: qMap, activePackIds: activeSet }).status,
+    "invalid"
+  );
+
+  // APP-D01 (2): Reversed question order Q50..Q01 MUST be rejected
+  assert.equal(
+    assessActiveSessionRestore(
+      { ...baseUnsubmittedPast, question_ids: [...r80Ids].reverse() },
+      { questionsMap: qMap, activePackIds: activeSet }
+    ).status,
+    "invalid"
+  );
+
+  // APP-D01 (3): Swapped points (Q01: 1->3, Q50: 3->1, sum still 100) MUST be rejected
+  const swappedPts = { ...r80Pts, "HP-080001": 3, "HP-080050": 1 };
+  assert.equal(
+    assessActiveSessionRestore(
+      { ...baseUnsubmittedPast, point_map: swappedPts },
+      { questionsMap: qMap, activePackIds: activeSet }
+    ).status,
+    "invalid"
+  );
+  assert.equal(
+    validateOfficialPastSessionQuestions(r80, { examId: "kh-advanced", examRound: 80, pointMap: swappedPts }).code,
+    "PAST_POINT_MISMATCH"
+  );
+
+  // APP-D01 (4): Replacing Q01 with UPH-080001 or H-000001 MUST be rejected
+  const uphQ1 = { ...r80[0], id: "UPH-080001", _pack_id: "user-past-kh-advanced" };
+  const selfQ1 = { ...r80[0], id: "H-000001", source_type: "original_theory", past_exam: null, _pack_id: "kh-advanced-final" };
+  for (const badQ of [uphQ1, selfQ1]) {
+    const modIds = [badQ.id, ...r80Ids.slice(1)];
+    const modRevs = { ...r80Revs, [badQ.id]: 1 };
+    delete modRevs["HP-080001"];
+    const modPts = { ...r80Pts, [badQ.id]: 1 };
+    delete modPts["HP-080001"];
+    const modMap = new Map(qMap);
+    modMap.set(badQ.id, badQ);
+    assert.equal(
+      assessActiveSessionRestore(
+        { ...baseUnsubmittedPast, question_ids: modIds, question_revisions: modRevs, point_map: modPts },
+        { questionsMap: modMap }
+      ).status,
+      "invalid"
+    );
+  }
+
+  // APP-D01 (5): Custom self-made mock (quiz_mode: "mock") containing official_past MUST be rejected
+  const mockPts10_30_10 = Object.fromEntries(
+    r80Ids.map((id, i) => [id, i < 10 ? 1 : i < 40 ? 2 : 3])
+  );
+  assert.equal(
+    assessActiveSessionRestore(
+      {
+        session_id: "M-BAD",
+        session_version: 1,
+        quiz_mode: "mock",
+        exam_id: "kh-advanced",
+        question_ids: r80Ids,
+        question_revisions: r80Revs,
+        point_map: mockPts10_30_10,
+        total_points: 100,
+        current_index: 0,
+        mock_answers: {},
+        mock_submitted: false,
+        results: {},
+        mock_summary: null,
+      },
+      { questionsMap: qMap }
+    ).status,
+    "invalid"
+  );
+
+  // APP-D02: Omitting attempt_id on past_exam session MUST be rejected
+  const noAttemptSess = { ...baseUnsubmittedPast };
+  delete noAttemptSess.attempt_id;
+  assert.equal(
+    assessActiveSessionRestore(noAttemptSess, { questionsMap: qMap, activePackIds: activeSet }).status,
+    "invalid"
+  );
+
+  // APP-D03: Strict past_exam_records validation (6 tampered cases rejected, valid uninstalled round preserved)
+  const validRec = {
+    exam_round: 77,
+    exam_date: "2026-02-07",
+    best_score: 84,
+    best_grade: "1급",
+    latest_score: 76,
+    latest_grade: "2급",
+    latest_attempt_id: "att-77-2",
+    latest_submitted_at: "2026-12-31T09:00:00+09:00",
+    attempt_count: 2,
+    completed_attempt_ids: ["att-77-1", "att-77-2"],
+    latest_wrong_question_ids: ["HP-077005", "HP-077049"],
+  };
+  const baseSnapForRec = {
+    packs: [{ pack_id: "kh-past-r080", pack_version: "1.0.0", pack_type: "questions", cert_id: "kh-advanced", title: "R80" }],
+    questions: r80,
+    tombstones: [],
+    tombstoneMeta: { generation: 0, by_exam: {} },
+    progressList: [],
+    logs: [],
+    settings: {
+      ui_prefs: { fontScale: 2, theme: "light", selectedExam: "kh-advanced" },
+      active_session: null,
+      past_exam_records: { "kh-advanced": { "77": validRec } },
+    },
+  };
+  const validBackup = await buildBackupJson(baseSnapForRec);
+  assert.equal((await validateBackupPayload(JSON.stringify(validBackup), baseSnapForRec)).valid, true);
+
+  const badRecordMutations = [
+    { ...validRec, best_score: 0, best_grade: "불합격", latest_score: 99, latest_grade: "1급" },
+    { ...validRec, best_grade: "bad" },
+    { ...validRec, attempt_count: 50, completed_attempt_ids: [] },
+    { ...validRec, completed_attempt_ids: ["att-77-1", "att-77-1"] },
+    { ...validRec, latest_attempt_id: "att-other" },
+    { ...validRec, latest_wrong_question_ids: ["H-000001"] },
+    { ...validRec, latest_wrong_question_ids: ["HP-080001"] },
+  ];
+  for (const badRec of badRecordMutations) {
+    const snapBad = structuredClone(baseSnapForRec);
+    snapBad.settings.past_exam_records["kh-advanced"]["77"] = badRec;
+    const b = await buildBackupJson(snapBad);
+    const v = await validateBackupPayload(JSON.stringify(b), baseSnapForRec);
+    assert.equal(v.valid, false, `Expected invalid for ${JSON.stringify(badRec)}`);
+  }
+
+  // APP-D04: Active pack parity — superseded older full pack excluded, while questions pack coexists cleanly
+  const snapTwoFull = {
+    packs: [
+      { pack_id: "kh-past-r080", pack_version: "1.0.0", pack_type: "full", cert_id: "kh-advanced", installed_at: "2026-12-01T00:00:00+09:00" },
+      { pack_id: "kh-advanced-final", pack_version: "2.0.0", pack_type: "full", cert_id: "kh-advanced", installed_at: "2026-12-30T00:00:00+09:00" },
+    ],
+    questions: r80,
+    progressMap: new Map(),
+    tombstoneKeys: new Set(),
+    passageMap: new Map(),
+    mediaKeys: new Set(),
+    tombstoneMeta: { generation: 0, pc_confirmed: true, by_exam: {} },
+    targetStandardsByExam: { "kh-advanced": "KH-ADV-2026" },
+    settings: { past_exam_records: {} },
+  };
+  assert.equal(buildOfficialPastRoundCatalog(snapTwoFull, "kh-advanced", "2026-12-31").length, 0);
+
+  const snapCoexistQuestions = {
+    ...snapTwoFull,
+    packs: [
+      { pack_id: "kh-past-r080", pack_version: "1.0.0", pack_type: "questions", cert_id: "kh-advanced" },
+      { pack_id: "kh-advanced-final", pack_version: "2.0.0", pack_type: "full", cert_id: "kh-advanced" },
+    ],
+  };
+  const catCoexist = buildOfficialPastRoundCatalog(snapCoexistQuestions, "kh-advanced", "2026-12-31");
+  assert.equal(catCoexist.length, 1);
+  assert.equal(catCoexist[0].canStartOfficialExam, true);
+
+  // APP-D05: Official examDate unaffected when UPH with 2000-01-01 precedes HP 50 questions
+  const oldUph = {
+    ...makeHpQ(80, 1, 2, { packId: "user-past-kh-advanced", examDate: "2000-01-01" }),
+    id: "UPH-080001",
+  };
+  const catUphFirst = buildOfficialPastRoundCatalog(
+    { ...snapCoexistQuestions, questions: [oldUph, ...r80] },
+    "kh-advanced",
+    "2026-12-31"
+  );
+  const catHpFirst = buildOfficialPastRoundCatalog(
+    { ...snapCoexistQuestions, questions: [...r80, oldUph] },
+    "kh-advanced",
+    "2026-12-31"
+  );
+  assert.equal(catUphFirst[0].examDate, "2026-10-17");
+  assert.equal(catHpFirst[0].examDate, "2026-10-17");
+
+  // APP-D06: Reversed E->A choice order blocked in catalog & restore, normalized by getOrderedChoicesForQuestion
+  const reversedChoices = [
+    { id: "E", text: "5" },
+    { id: "D", text: "4" },
+    { id: "C", text: "3" },
+    { id: "B", text: "2" },
+    { id: "A", text: "1" },
+  ];
+  const r80RevChoice = r80.map((q, i) => (i === 0 ? { ...q, choices: reversedChoices } : q));
+  assert.equal(hasCanonicalFiveChoiceOrder(r80RevChoice[0]), false);
+  assert.deepEqual(
+    getOrderedChoicesForQuestion(r80RevChoice[0]).map((c) => c.id),
+    ["A", "B", "C", "D", "E"]
+  );
+  const catRevChoice = buildOfficialPastRoundCatalog(
+    { ...snapCoexistQuestions, questions: r80RevChoice },
+    "kh-advanced",
+    "2026-12-31"
+  );
+  assert.equal(catRevChoice[0].canStartOfficialExam, false);
+
+  // APP-D08: Explicit _01/_02 filename role overrides alt wording containing "선택지"
+  const splitPriority = splitPastExamMedia([
+    { path: "assets/kh_past_080_q03_01.png", alt: "선택지와 비교할 제시 자료" },
+    { path: "assets/kh_past_080_q03_02.png", alt: "보기 사진" },
+  ]);
+  assert.equal(splitPriority.stimulusMedia.length, 1);
+  assert.equal(splitPriority.stimulusMedia[0].path, "assets/kh_past_080_q03_01.png");
+  assert.equal(splitPriority.choiceGridMedia.length, 1);
+  assert.equal(splitPriority.choiceGridMedia[0].path, "assets/kh_past_080_q03_02.png");
+
+  // APP-D07, D09, D10, D02(db) static integrity checks
+  const appSrc = fs.readFileSync(path.join(ROOT, "app/js/app.js"), "utf-8");
+  const dbSrc = fs.readFileSync(path.join(ROOT, "app/js/db.js"), "utf-8");
+  assert.match(appSrc, /neutralPassageLabel/);
+  assert.match(appSrc, /isPendingPastExam \? "dock-grid-3" : "dock-grid-4"/);
+  assert.match(appSrc, /roundOfficialIdSet\.has\(id\)/);
+  assert.match(appSrc, /getOrderedChoicesForQuestion\(question\)/);
+  assert.match(appSrc, /renderSafeUnderlineHtml\(\s*q\.stimulus_box\s*\)/);
+  assert.match(dbSrc, /MISSING_ATTEMPT_ID/);
+  assert.match(dbSrc, /PAST_SESSION_METADATA_MISMATCH/);
+  assert.match(dbSrc, /SELF_MOCK_FORBIDS_OFFICIAL_PAST/);
 });
