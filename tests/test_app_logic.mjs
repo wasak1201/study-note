@@ -4118,8 +4118,14 @@ test("37. v1.7.2 Image Zoom Back Regression: Modal-only pop preserves active sub
     false
   );
 
-  // Verify app.js syncs replaceSpaHistory on sub-concept switch & uses modal-only fast path
+  // Verify app.js syncs replaceSpaHistory on sub-concept switch, uses modal-only fast path,
+  // and NEVER clears focusConceptId during renderConceptsView (uses pendingJumpFocusId for one-shot jump)
   const appSrc = fs.readFileSync(path.join(ROOT, "app/js/app.js"), "utf-8");
   assert.match(appSrc, /isModalOnlyPopTransition\(/);
   assert.match(appSrc, /replaceSpaHistory\(\{\s*conceptId:\s*cid\s*\}\)/);
+  assert.match(appSrc, /state\.conceptNav\.pendingJumpFocusId/);
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(state\.conceptNav\.focusConceptId\)\s*\{\s*const focusId = state\.conceptNav\.focusConceptId;\s*state\.conceptNav\.focusConceptId = null;/
+  );
 });

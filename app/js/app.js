@@ -1851,6 +1851,7 @@ function openConceptDetailById(conceptId, returnContext = null) {
     partKey: target.partKey || target.unitId || target.partLabel || "기본 파트",
     chapterKey: target.chapterCode || target.chapterId || target.chapterTitle || target.conceptId,
     focusConceptId: target.conceptId,
+    pendingJumpFocusId: target.conceptId,
     revealedCloze: new Set(),
   };
   state.conceptState.lastConceptId = target.conceptId;
@@ -2382,6 +2383,9 @@ async function renderConceptsView() {
       }
       if ((state.conceptNav.heritageCategoryByConcept[cid] || "ALL") === cat) return;
       state.conceptNav.heritageCategoryByConcept[cid] = cat;
+      if (detailViewMode === "card") {
+        state.conceptNav.focusConceptId = cid;
+      }
       const prevY = window.scrollY;
       await renderConceptsView();
       window.scrollTo({ top: prevY, behavior: "instant" });
@@ -2525,9 +2529,10 @@ async function renderConceptsView() {
   }
 
   // Smooth jump directly to exact concept anchor when opened from Wrong Note / Quiz / Search (REQ §8, §14)
-  if (state.conceptNav.focusConceptId) {
-    const focusId = state.conceptNav.focusConceptId;
-    state.conceptNav.focusConceptId = null;
+  // NOTE: Keep focusConceptId intact so card-mode re-renders (category filter, pin toggle, image zoom back) stay on the active sub-concept!
+  if (state.conceptNav.pendingJumpFocusId) {
+    const focusId = state.conceptNav.pendingJumpFocusId;
+    state.conceptNav.pendingJumpFocusId = null;
     requestAnimationFrame(() => {
       const el = document.getElementById(`concept-anchor-${focusId}`);
       if (el) {
