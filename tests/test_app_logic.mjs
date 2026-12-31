@@ -99,6 +99,7 @@ import {
   renderConceptInlineHtml,
   renderConceptVisualHtml,
   renderFormulaClozeHtml,
+  renderHeritageCardsHtml,
   renderKoreanDiffHtml,
   togglePartExpansion,
 } from "../app/js/concepts.js";
@@ -3448,8 +3449,8 @@ test("33. v1.6.3 Regressions: Cert Switch History Rewind, Tier-1 Dynamic Cert Ba
   assert.match(appSrc, /id="btn-sub-next"/);
   assert.match(cssSrc, /\.chapter-sub-grid\s*\{/);
 
-  // 4. Service Worker cache version bumped (v1.6.3 -> v1.7.0+)
-  assert.match(swSrc, /v1\.(6\.3|7\.0)-/);
+  // 4. Service Worker cache version bumped (v1.6.3 -> v1.7.x+)
+  assert.match(swSrc, /v1\.(6\.3|7\.\d+)-/);
 });
 
 test("34. v1.7.0 Phase 2 Regressions: Official Past Round Exam, HP vs UPH Policy, Subject Filter, Attempt Idempotency, Spoiler Shield & Backup Compatibility", async () => {
@@ -3693,12 +3694,12 @@ test("34. v1.7.0 Phase 2 Regressions: Official Past Round Exam, HP vs UPH Policy
   const badRes = await validateBackupPayload(JSON.stringify(badBackup), snapForBackup);
   assert.equal(badRes.valid, false);
 
-  // 10. Heritage 2-column card grid CSS & v1.7.0 SW version check
+  // 10. Heritage 2-column card grid CSS & v1.7.x SW version check
   const cssSrc = fs.readFileSync(path.join(ROOT, "app/styles/main.css"), "utf-8");
   const swSrc = fs.readFileSync(path.join(ROOT, "app/sw.js"), "utf-8");
   assert.match(cssSrc, /\.heritage-media-grid\s*\{/);
   assert.match(cssSrc, /\.past-round-card\s*\{/);
-  assert.match(swSrc, /v1\.7\.0-/);
+  assert.match(swSrc, /v1\.7\.\d+-/);
 });
 
 test("35. v1.7.0 Codex APP-D01~D10 Regressions: Past Session Integrity, Attempt ID, Records Validation, Active Pack Parity, Choice Order & Spoiler Shields", async () => {
@@ -3988,4 +3989,69 @@ test("35. v1.7.0 Codex APP-D01~D10 Regressions: Past Session Integrity, Attempt 
   assert.match(dbSrc, /MISSING_ATTEMPT_ID/);
   assert.match(dbSrc, /PAST_SESSION_METADATA_MISMATCH/);
   assert.match(dbSrc, /SELF_MOCK_FORBIDS_OFFICIAL_PAST/);
+});
+
+test("36. v1.7.1 Dedicated Heritage Encyclopedia Cards: Filtering, UNESCO Chip, Fallback & XSS Escaping", () => {
+  const sampleConcept = {
+    conceptId: "KH-P09-C46-S01",
+    heritageCards: [
+      {
+        card_id: "HC-1",
+        name: "울주 대곡리 반구대 암각화",
+        era: "신석기설 유력",
+        region: "울산 울주",
+        category: "암각화",
+        unesco: "유네스코 2025",
+        media_path: "assets/photos/khs_bangudae.jpg",
+        visual_clue: "고래 사냥 그림",
+        description: "반구천의 암각화 핵심 유산",
+        compare_vs: "고령 양전동 <script>alert(1)</script>",
+      },
+      {
+        card_id: "HC-2",
+        name: "빗살무늬 토기",
+        era: "신석기",
+        region: "서울 암사동",
+        category: "토기",
+        unesco: "",
+        media_path: "assets/photos/p01_c01_comb_pottery.jpg",
+        visual_clue: "밑이 뾰족한 빗살무늬",
+        description: "강가 저장용 토기",
+        compare_vs: "민무늬 토기",
+      },
+    ],
+  };
+
+  const urlMap = new Map([
+    ["assets/photos/khs_bangudae.jpg", { url: "blob:bangudae", assetKey: "k1", isSvg: false }],
+    ["assets/photos/p01_c01_comb_pottery.jpg", { url: "blob:comb", assetKey: "k2", isSvg: false }],
+  ]);
+
+  const htmlAll = renderHeritageCardsHtml(sampleConcept, urlMap, "ALL");
+  assert.match(htmlAll, /전체 2/);
+  assert.match(htmlAll, /암각화 1/);
+  assert.match(htmlAll, /토기 1/);
+  assert.match(htmlAll, /유네스코 1/);
+  assert.match(htmlAll, /울주 대곡리 반구대 암각화/);
+  assert.match(htmlAll, /빗살무늬 토기/);
+  assert.match(htmlAll, /사진 어디를 볼까\?/);
+  assert.match(htmlAll, /닮은꼴 VS 비교/);
+  assert.doesNotMatch(htmlAll, /<script>alert/);
+  assert.match(htmlAll, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+  const htmlUnesco = renderHeritageCardsHtml(sampleConcept, urlMap, "UNESCO");
+  assert.match(htmlUnesco, /울주 대곡리 반구대 암각화/);
+  assert.doesNotMatch(htmlUnesco, /data-hcard-id="HC-2"/);
+
+  const htmlCat = renderHeritageCardsHtml(sampleConcept, urlMap, "토기");
+  assert.match(htmlCat, /data-hcard-id="HC-2"/);
+  assert.doesNotMatch(htmlCat, /data-hcard-id="HC-1"/);
+
+  // Unknown category safely falls back to ALL
+  const htmlFallback = renderHeritageCardsHtml(sampleConcept, urlMap, "존재하지않는분류");
+  assert.match(htmlFallback, /data-hcard-id="HC-1"/);
+  assert.match(htmlFallback, /data-hcard-id="HC-2"/);
+
+  // Normal concept without heritageCards returns empty string
+  assert.equal(renderHeritageCardsHtml({ conceptId: "KH-P01-C01-S01", heritageCards: [] }, urlMap, "ALL"), "");
 });

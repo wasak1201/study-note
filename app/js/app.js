@@ -98,6 +98,7 @@ import {
   renderConceptDetailHtml,
   renderConceptInlineHtml,
   renderConceptVisualHtml,
+  renderHeritageCardsHtml,
   renderResponsiveTableHtml,
 } from "./concepts.js";
 import {
@@ -2122,15 +2123,41 @@ async function renderConceptsView() {
   for (const concept of conceptsToRender) {
     const note = notesMap[concept.conceptId] || {};
     const isPinned = isConceptInManualSummary(note);
-    const mediaHtml = await renderMediaListHtml(
-      concept.media,
-      concept._pack_id,
-      concept._pack_version,
-      { galleryMode: "heritage_cards" }
-    );
-    const visualHtml = renderConceptVisualHtml(concept, {
-      revealedCloze: state.conceptNav.revealedCloze,
-    });
+    const hasHeritageCards = Array.isArray(concept.heritageCards) && concept.heritageCards.length > 0;
+
+    let heritageDeckHtml = "";
+    let mediaHtml = "";
+    let visualHtml = "";
+    if (hasHeritageCards) {
+      const mediaInfoMap = new Map();
+      for (const card of concept.heritageCards) {
+        const mPath = card?.media_path;
+        if (!mPath || mediaInfoMap.has(mPath)) continue;
+        const assetKey = makeMediaKey(concept._pack_id, concept._pack_version, mPath);
+        const blob = await getMediaBlob(assetKey);
+        if (blob) {
+          const isSvg = mPath.toLowerCase().endsWith(".svg") || blob.type.includes("svg");
+          const url = URL.createObjectURL(blob);
+          state.objectUrls.push(url);
+          mediaInfoMap.set(mPath, { url, assetKey, isSvg });
+        }
+      }
+      if (!state.conceptNav.heritageCategoryByConcept) {
+        state.conceptNav.heritageCategoryByConcept = {};
+      }
+      const activeCat = state.conceptNav.heritageCategoryByConcept[concept.conceptId] || "ALL";
+      heritageDeckHtml = renderHeritageCardsHtml(concept, mediaInfoMap, activeCat);
+    } else {
+      mediaHtml = await renderMediaListHtml(
+        concept.media,
+        concept._pack_id,
+        concept._pack_version,
+        { galleryMode: "heritage_cards" }
+      );
+      visualHtml = renderConceptVisualHtml(concept, {
+        revealedCloze: state.conceptNav.revealedCloze,
+      });
+    }
 
     const photoCredits = (concept.media || []).filter((m) => m && m.author);
     const photoRefHtml = photoCredits
@@ -2164,6 +2191,46 @@ async function renderConceptsView() {
     const showDistinctMemoryTip = Boolean(
       concept.memoryTip && concept.memoryTip.trim() !== (concept.exam1LineNote || "").trim()
     );
+
+    if (hasHeritageCards) {
+      const tableHtml = concept.comparisonTable
+        ? `
+          <section class="template-section">
+            <div class="template-section-head">${svgIcon("layers", "ico-sm")}<span>한눈에 보는 3초 비교표</span></div>
+            ${renderResponsiveTableHtml(concept.comparisonTable)}
+          </section>
+        `
+        : "";
+
+      conceptBlocksHtml.push(`
+        <article id="concept-anchor-${escapeHtml(concept.conceptId)}" class="chapter-concept-block heritage-encyclopedia-block" data-concept-block="${escapeHtml(concept.conceptId)}">
+          <div class="chapter-section-header">
+            <h3 class="chapter-section-title">${escapeHtml(displayTitle)}</h3>
+            <button class="pin-toggle-btn ${isPinned ? "active" : ""}" type="button" data-pin-concept="${escapeHtml(
+              concept.conceptId
+            )}" aria-pressed="${isPinned ? "true" : "false"}">
+              ${svgIcon(isPinned ? "pin-filled" : "pin", "ico-sm")}
+              <span>${isPinned ? "요약 담김" : "암기 요약 담기"}</span>
+            </button>
+          </div>
+
+          ${heritageDeckHtml}
+          ${tableHtml}
+
+          ${
+            refHtml
+              ? `
+                <details class="accordion">
+                  <summary>참고 출처 및 사진 라이선스 (${totalRefCount})</summary>
+                  <div class="accordion-body">${refHtml}</div>
+                </details>
+              `
+              : ""
+          }
+        </article>
+      `);
+      continue;
+    }
 
     conceptBlocksHtml.push(`
       <article id="concept-anchor-${escapeHtml(concept.conceptId)}" class="chapter-concept-block" data-concept-block="${escapeHtml(concept.conceptId)}">
@@ -2282,6 +2349,22 @@ async function renderConceptsView() {
   });
 
   // Sub-concept view mode toggle (카드별 보기 / N개 한눈에 보기) & card selector (v1.6.3)
+  for (const hbtn of els.main.querySelectorAll("[data-hcard-cat]")) {
+    hbtn.addEventListener("click", async () => {
+      const cid = hbtn.dataset.hcardConcept;
+      const cat = hbtn.dataset.hcardCat || "ALL";
+      if (!cid) return;
+      if (!state.conceptNav.heritageCategoryByConcept) {
+        state.conceptNav.heritageCategoryByConcept = {};
+      }
+      if ((state.conceptNav.heritageCategoryByConcept[cid] || "ALL") === cat) return;
+      state.conceptNav.heritageCategoryByConcept[cid] = cat;
+      const prevY = window.scrollY;
+      await renderConceptsView();
+      window.scrollTo({ top: prevY, behavior: "instant" });
+    });
+  }
+
   for (const mbtn of els.main.querySelectorAll("[data-sub-view-mode]")) {
     mbtn.addEventListener("click", async () => {
       const nextMode = mbtn.dataset.subViewMode === "all" ? "all" : "card";

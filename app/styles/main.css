@@ -3898,3 +3898,178 @@ textarea,
   color: var(--text-muted);
   font-size: 0.73rem;
 }
+
+/* v1.7.1 Dedicated Cultural Heritage Encyclopedia Card Layout (ch46) */
+.hcard-toolbar {
+  margin-bottom: 10px;
+}
+.hcard-filter-row {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 0 6px;
+  -webkit-overflow-scrolling: touch;
+}
+.hcard-chip {
+  flex-shrink: 0;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.hcard-chip.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-fg);
+}
+.hcard-chip.unesco {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+}
+.hcard-deck {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.hcard-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+.hcard-head {
+  padding: 13px 14px 10px;
+}
+.hcard-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 7px;
+}
+.hcard-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.hcard-badge.era {
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+.hcard-badge.region {
+  background: var(--surface-subtle);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.hcard-badge.cat {
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+}
+.hcard-badge.unesco {
+  background: var(--warning-bg);
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+}
+.hcard-name {
+  margin: 0;
+  font-size: 1.04rem;
+  font-weight: 800;
+  line-height: 1.35;
+  color: var(--text);
+  word-break: keep-all;
+}
+.hcard-photo-wrap {
+  position: relative;
+  background: #FFFFFF;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  min-height: 170px;
+  max-height: 280px;
+}
+.hcard-photo-wrap img {
+  max-width: 100%;
+  max-height: 256px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  cursor: zoom-in;
+  border-radius: 6px;
+}
+.hcard-zoom-hint {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(18, 22, 20, 0.64);
+  color: #FFFFFF;
+  font-size: 0.68rem;
+  font-weight: 700;
+  pointer-events: none;
+}
+.hcard-photo-missing {
+  padding: 14px;
+  text-align: center;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.hcard-body {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hcard-block {
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 0.87rem;
+  line-height: 1.58;
+  color: var(--text);
+  word-break: keep-all;
+}
+.hcard-block p {
+  margin: 3px 0 0;
+}
+.hcard-block-label {
+  font-size: 0.76rem;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+.hcard-block.clue {
+  background: var(--primary-tint);
+  border-left: 3px solid var(--primary);
+}
+.hcard-block.clue .hcard-block-label {
+  color: var(--primary);
+}
+.hcard-block.desc {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.hcard-block.desc .hcard-block-label {
+  color: var(--text);
+}
+.hcard-block.warn {
+  background: var(--warning-bg);
+  border-left: 3px solid var(--warning);
+}
+.hcard-block.warn .hcard-block-label {
+  color: var(--warning);
+}

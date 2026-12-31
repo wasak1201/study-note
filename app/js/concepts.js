@@ -572,6 +572,7 @@ export function buildVerifiedConceptCatalog(snapshot, todayKst = getKstDateStrin
       cbtNewTypePoints,
       comparisonTable,
       media: mediaList,
+      heritageCards: Array.isArray(sc?.heritage_cards) ? sc.heritage_cards : [],
       _pack_id: sc?._pack_id || primary?._pack_id || "",
       _pack_version: sc?._pack_version || primary?._pack_version || "",
       references: Array.from(refMap.values()),
@@ -1270,4 +1271,125 @@ export function renderCa1TrapAndCbtHtml(concept) {
       : "";
 
   return `${trapsHtml}${cbtHtml}`;
+}
+
+/**
+ * Renders dedicated visual encyclopedia cards for Cultural Heritage concepts (`heritage_cards[]`).
+ * Each card unites: era/region/category/UNESCO badges + zoomable real photo +
+ * visual clue ("사진 어디를 볼까?") + core exam description + lookalike VS warning.
+ */
+export function renderHeritageCardsHtml(concept, mediaInfoMap = new Map(), activeCategory = "ALL") {
+  const cards = Array.isArray(concept?.heritageCards) ? concept.heritageCards : [];
+  if (cards.length === 0) return "";
+
+  const cid = String(concept.conceptId || "");
+  const catCounts = new Map();
+  let unescoCount = 0;
+  for (const card of cards) {
+    const cat = String(card?.category || "기타").trim() || "기타";
+    catCounts.set(cat, (catCounts.get(cat) || 0) + 1);
+    if (card?.unesco && String(card.unesco).trim()) unescoCount++;
+  }
+
+  const validCats = new Set(["ALL", ...catCounts.keys()]);
+  if (unescoCount > 0) validCats.add("UNESCO");
+  const resolvedCat = validCats.has(activeCategory) ? activeCategory : "ALL";
+
+  const filtered = cards.filter((card) => {
+    if (resolvedCat === "ALL") return true;
+    if (resolvedCat === "UNESCO") return Boolean(card?.unesco && String(card.unesco).trim());
+    return (String(card?.category || "기타").trim() || "기타") === resolvedCat;
+  });
+
+  const filterChips = [
+    `<button class="hcard-chip ${resolvedCat === "ALL" ? "active" : ""}" type="button" data-hcard-concept="${escapeHtml(cid)}" data-hcard-cat="ALL" aria-pressed="${resolvedCat === "ALL" ? "true" : "false"}">전체 ${cards.length}</button>`,
+    ...Array.from(catCounts.entries()).map(
+      ([cat, cnt]) =>
+        `<button class="hcard-chip ${resolvedCat === cat ? "active" : ""}" type="button" data-hcard-concept="${escapeHtml(cid)}" data-hcard-cat="${escapeHtml(cat)}" aria-pressed="${resolvedCat === cat ? "true" : "false"}">${escapeHtml(cat)} ${cnt}</button>`
+    ),
+  ];
+  if (unescoCount > 0) {
+    filterChips.push(
+      `<button class="hcard-chip unesco ${resolvedCat === "UNESCO" ? "active" : ""}" type="button" data-hcard-concept="${escapeHtml(cid)}" data-hcard-cat="UNESCO" aria-pressed="${resolvedCat === "UNESCO" ? "true" : "false"}">유네스코 ${unescoCount}</button>`
+    );
+  }
+
+  const cardsHtml = filtered
+    .map((card) => {
+      const mInfo = mediaInfoMap instanceof Map ? mediaInfoMap.get(card.media_path) : null;
+      const safeName = String(card.name || "문화유산");
+      const safeEra = String(card.era || "").trim();
+      const safeRegion = String(card.region || "").trim();
+      const safeCat = String(card.category || "").trim();
+      const safeUnesco = String(card.unesco || "").trim();
+      const zoomCap = [safeName, safeEra, safeRegion].filter(Boolean).join(" · ");
+
+      const photoHtml = mInfo?.url
+        ? `
+          <div class="hcard-photo-wrap">
+            <img src="${mInfo.url}" alt="${escapeHtml(zoomCap || safeName)}" loading="lazy"
+              data-zoom-src="${mInfo.url}"
+              data-zoom-asset-key="${mInfo.isSvg ? escapeHtml(mInfo.assetKey || "") : ""}"
+              data-zoom-cap="${escapeHtml(zoomCap || safeName)}"
+              data-zoom-alt="${escapeHtml(safeName)}" />
+            <span class="hcard-zoom-hint" aria-hidden="true">탭하여 확대</span>
+          </div>
+        `
+        : `<div class="hcard-photo-missing">사진을 불러오지 못했습니다 (${escapeHtml(card.media_path || "")})</div>`;
+
+      return `
+        <article class="hcard-item" data-hcard-id="${escapeHtml(card.card_id || safeName)}">
+          <div class="hcard-head">
+            <div class="hcard-badges">
+              ${safeEra ? `<span class="hcard-badge era">${escapeHtml(safeEra)}</span>` : ""}
+              ${safeRegion ? `<span class="hcard-badge region">${escapeHtml(safeRegion)}</span>` : ""}
+              ${safeCat ? `<span class="hcard-badge cat">${escapeHtml(safeCat)}</span>` : ""}
+              ${safeUnesco ? `<span class="hcard-badge unesco">${escapeHtml(safeUnesco)}</span>` : ""}
+            </div>
+            <h4 class="hcard-name">${escapeHtml(safeName)}</h4>
+          </div>
+          ${photoHtml}
+          <div class="hcard-body">
+            ${
+              card.visual_clue
+                ? `
+                  <div class="hcard-block clue">
+                    <div class="hcard-block-label">사진 어디를 볼까? (3초 판별)</div>
+                    <p>${renderConceptInlineHtml(card.visual_clue)}</p>
+                  </div>
+                `
+                : ""
+            }
+            ${
+              card.description
+                ? `
+                  <div class="hcard-block desc">
+                    <div class="hcard-block-label">핵심 설명 · 출제 포인트</div>
+                    <p>${renderConceptInlineHtml(card.description)}</p>
+                  </div>
+                `
+                : ""
+            }
+            ${
+              card.compare_vs
+                ? `
+                  <div class="hcard-block warn">
+                    <div class="hcard-block-label">닮은꼴 VS 비교 (혼동 주의)</div>
+                    <p>${renderConceptInlineHtml(card.compare_vs)}</p>
+                  </div>
+                `
+                : ""
+            }
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="hcard-toolbar" role="region" aria-label="문화재 유형 필터">
+      <div class="hcard-filter-row">${filterChips.join("")}</div>
+    </div>
+    <div class="hcard-deck">${cardsHtml}</div>
+  `;
 }
