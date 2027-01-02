@@ -4143,3 +4143,39 @@ test("38. v1.7.4 Quiz Choice & Strike In-Place DOM Update (Zero Image Reload / Z
   assert.match(block, /cb\.classList\.toggle\("struck"/);
   assert.doesNotMatch(block, /\brender\(\)\s*;/);
 });
+
+test("39. v1.7.5 Compact Official Past Round Picker & In-Place Detail Panel (No Long Vertical Stack)", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "app/js/app.js"), "utf-8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "app/styles/main.css"), "utf-8");
+
+  // State tracks selected round & resets on cert switch
+  assert.match(appSrc, /activePastRound:\s*null/);
+  assert.match(appSrc, /state\.quizForm\.activePastRound\s*=\s*null;/);
+
+  // Renders compact picker grid + single detail slot instead of stacked past-round-list
+  assert.match(appSrc, /id="past-round-picker"/);
+  assert.match(appSrc, /id="past-round-detail-slot"/);
+  assert.match(appSrc, /data-select-past-round=/);
+  assert.match(appSrc, /renderSelectedPastRoundCardHtml/);
+  assert.match(appSrc, /bindPastRoundDetailActions/);
+
+  // Clicking a round pill updates DOM in-place without calling full render()
+  const pickerHandler = appSrc.match(
+    /for\s*\(const btn of els\.main\.querySelectorAll\("\[data-select-past-round\]"\)\)[\s\S]*?bindPastRoundDetailActions\(slot\);[\s\S]*?\}\);/
+  );
+  assert.ok(pickerHandler, "past round picker click handler must exist");
+  assert.match(pickerHandler[0], /pbtn\.classList\.toggle\("active"/);
+  assert.match(pickerHandler[0], /aria-pressed/);
+  assert.doesNotMatch(pickerHandler[0], /\brender\(\)\s*;/);
+
+  // All action buttons (resume / start official / retry wrong / individual practice) remain wired inside detail slot
+  assert.match(appSrc, /data-resume-past-round/);
+  assert.match(appSrc, /data-start-official-round/);
+  assert.match(appSrc, /data-retry-round-wrong/);
+  assert.match(appSrc, /data-solve-round/);
+
+  // CSS defines responsive grid picker & detail styles
+  assert.match(cssSrc, /\.past-round-picker\s*\{/);
+  assert.match(cssSrc, /\.past-round-pill\.active\s*\{/);
+  assert.match(cssSrc, /\.past-round-detail-slot\s*\{/);
+});

@@ -3759,7 +3759,99 @@ textarea,
   border: 1px solid var(--border);
 }
 
-/* v1.7.0 Official Past Exam Round Cards & Source Badges */
+/* v1.7.0 / v1.7.5 Official Past Exam Compact Round Picker & Detail Card */
+.past-round-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+@media (min-width: 520px) {
+  .past-round-picker {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+.past-round-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 9px 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+  font-family: inherit;
+  min-height: 52px;
+}
+.past-round-pill:active {
+  transform: scale(0.97);
+}
+.past-round-pill-num {
+  font-size: 0.88rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+.past-round-pill-sub {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+.past-round-pill.is-done {
+  border-color: var(--correct);
+  background: var(--correct-bg);
+}
+.past-round-pill.is-done .past-round-pill-sub {
+  color: var(--correct);
+  font-weight: 700;
+}
+.past-round-pill.is-progress {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+.past-round-pill.is-progress .past-round-pill-sub {
+  color: var(--primary);
+  font-weight: 700;
+}
+.past-round-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #FFFFFF;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+.past-round-pill.active .past-round-pill-sub {
+  color: rgba(255, 255, 255, 0.88);
+}
+.past-round-detail-slot {
+  margin-top: 10px;
+}
+.past-round-hint {
+  margin: 0;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--border);
+  background: var(--bg);
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+.past-round-detail-card {
+  animation: pastDetailFadeIn 0.14s ease-out;
+}
+@keyframes pastDetailFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
 .past-round-list {
   display: flex;
   flex-direction: column;

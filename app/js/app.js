@@ -204,6 +204,7 @@ const state = {
     partOrder: "random",
     sourceFilter: "all", // "all" | "self" | "official_past"
     selectedRounds: [], // [] = all rounds
+    activePastRound: null, // selected official past exam round in Section 3 picker
   },
   summaryFilter: "all", // "all" | "concepts" | "questions"
   editingPastQuestion: null,
@@ -827,6 +828,8 @@ async function switchActiveCert(certId) {
   };
   state.quizSubView = "hub";
   state.quizForm.partKey = "";
+  state.quizForm.selectedRounds = [];
+  state.quizForm.activePastRound = null;
   state.conceptReturnContext = null;
   await setSetting("ui_prefs", state.uiPrefs);
   applyUiPrefs();
@@ -3069,78 +3072,117 @@ function renderQuizHubView() {
       ? `대한상공회의소 공식 시험 기준에 따라 <strong>3개 과목 각 20문항(총 60문항 · 문항당 5점 · 과목당 100점)</strong>을 고정 출제합니다. 최종 제출 시 <strong>과목당 40점 미만 과락</strong>과 <strong>3과목 평균 60점 이상 합격</strong> 여부를 판정합니다.`
       : `자체 제작 문항을 기반으로 한능검 심화 <strong>추정 출제 비중 모델</strong>과 차등 배점(1·2·3점, 총 100점)을 적용해 <strong>50문항</strong>을 출제합니다. 공식 기출은 별도 회차별 풀이에서 응시할 수 있습니다.`;
 
+  const validActivePastRound = officialPastCatalog.some(
+    (r) => r.examRound === Number(state.quizForm.activePastRound)
+  )
+    ? Number(state.quizForm.activePastRound)
+    : null;
+  state.quizForm.activePastRound = validActivePastRound;
+
+  const isRoundInProgress = (r) =>
+    belongsToCert &&
+    activeSession?.quiz_mode === "past_exam" &&
+    activeSession?.mock_submitted !== true &&
+    Number(activeSession?.exam_round) === r.examRound &&
+    (sessionHealth.status === "ok" || sessionHealth.status === "partial");
+
+  const renderSelectedPastRoundCardHtml = (selectedRoundNum) => {
+    const r = officialPastCatalog.find((item) => item.examRound === selectedRoundNum);
+    if (!r) {
+      return `<p class="past-round-hint">위에서 풀고 싶은 회차를 누르면 해당 회차의 실전 시험 풀기 버튼이 표시됩니다.</p>`;
+    }
+    const isActiveRound = isRoundInProgress(r);
+    const activeAnswered = isActiveRound
+      ? Object.values(activeSession.mock_answers || {}).filter(Boolean).length
+      : 0;
+    const rec = r.record;
+    const roundOfficialIdSet = new Set((r.officialQuestions || []).map((q) => q.id));
+    const wrongIds = Array.isArray(rec?.latest_wrong_question_ids)
+      ? rec.latest_wrong_question_ids.filter((id) => roundOfficialIdSet.has(id))
+      : [];
+
+    return `
+      <div class="past-round-card past-round-detail-card ${isActiveRound ? "in-progress" : ""}">
+        <div class="past-round-head">
+          <div class="past-round-title">제${r.examRound}회 ${escapeHtml(activeCert.name)}</div>
+          <span class="mode-badge">${r.canStartOfficialExam ? `${r.requiredCount}문항 · ${r.totalPoints}점` : `${r.officialCount}/${r.requiredCount}문항`}</span>
+        </div>
+        <div class="past-round-meta">
+          ${r.examDate ? `시행일 ${escapeHtml(r.examDate)}` : "시행일 미기재"}${
+            r.manualCount > 0 ? ` · 직접 등록 ${r.manualCount}문항 보존` : ""
+          }
+        </div>
+        <div class="past-round-stats">
+          ${
+            isActiveRound
+              ? `<span class="past-stat-pill progress">진행 중 ${activeAnswered} / ${r.requiredCount}</span>`
+              : ""
+          }
+          ${
+            rec
+              ? `<span class="past-stat-pill grade">최고 ${rec.best_score}점${rec.best_grade ? ` · ${escapeHtml(rec.best_grade)}` : ""}</span>
+                 <span class="past-stat-pill">최근 ${rec.latest_score}점 · ${rec.attempt_count}회 응시</span>`
+              : `<span class="past-stat-pill">미응시</span>`
+          }
+        </div>
+        ${
+          !r.canStartOfficialExam && r.blockReason
+            ? `<div class="banner warn" style="margin-bottom:8px;font-size:0.78rem;">${escapeHtml(r.blockReason)}</div>`
+            : ""
+        }
+        <div class="past-round-actions">
+          ${
+            isActiveRound
+              ? `<button class="btn btn-primary btn-sm" type="button" data-resume-past-round="${r.examRound}" ${locked ? "disabled" : ""}>이어서 풀기</button>`
+              : ""
+          }
+          ${
+            r.canStartOfficialExam
+              ? `<button class="btn ${isActiveRound ? "btn-secondary" : "btn-primary"} btn-sm" type="button" data-start-official-round="${r.examRound}" ${locked ? "disabled" : ""}>${rec ? "다시 풀기" : "실전 시험 풀기"}</button>`
+              : r.practiceQuestions.length > 0
+              ? `<button class="btn btn-secondary btn-sm" type="button" data-solve-round="${r.examRound}" ${locked ? "disabled" : ""}>개별 연습 (${r.practiceQuestions.length}문항)</button>`
+              : ""
+          }
+          ${
+            wrongIds.length > 0
+              ? `<button class="btn btn-secondary btn-sm" type="button" data-retry-round-wrong="${r.examRound}" ${locked ? "disabled" : ""}>회차 오답 다시 풀기 (${wrongIds.length})</button>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  };
+
   const pastRoundCardsHtml = officialPastCatalog.length > 0
     ? `
-      <div class="past-round-list">
+      <div id="past-round-picker" class="past-round-picker" role="group" aria-label="공식 기출 회차 선택">
         ${officialPastCatalog
           .map((r) => {
-            const isActiveRound =
-              belongsToCert &&
-              activeSession?.quiz_mode === "past_exam" &&
-              activeSession?.mock_submitted !== true &&
-              Number(activeSession?.exam_round) === r.examRound &&
-              (sessionHealth.status === "ok" || sessionHealth.status === "partial");
-            const activeAnswered = isActiveRound
-              ? Object.values(activeSession.mock_answers || {}).filter(Boolean).length
-              : 0;
+            const isActiveRound = isRoundInProgress(r);
             const rec = r.record;
-            const roundOfficialIdSet = new Set((r.officialQuestions || []).map((q) => q.id));
-            const wrongIds = Array.isArray(rec?.latest_wrong_question_ids)
-              ? rec.latest_wrong_question_ids.filter((id) => roundOfficialIdSet.has(id))
-              : [];
-
+            const isSelected = validActivePastRound === r.examRound;
+            const statusText = isActiveRound
+              ? "진행 중"
+              : rec
+              ? `${rec.best_score}점`
+              : "미응시";
+            const statusClass = isActiveRound ? "is-progress" : rec ? "is-done" : "";
             return `
-              <div class="past-round-card ${isActiveRound ? "in-progress" : ""}">
-                <div class="past-round-head">
-                  <div class="past-round-title">제${r.examRound}회 ${escapeHtml(activeCert.name)}</div>
-                  <span class="mode-badge">${r.canStartOfficialExam ? `${r.requiredCount}문항 · ${r.totalPoints}점` : `${r.officialCount}/${r.requiredCount}문항`}</span>
-                </div>
-                <div class="past-round-meta">
-                  ${r.examDate ? `시행일 ${escapeHtml(r.examDate)}` : "시행일 미기재"}${
-                    r.manualCount > 0 ? ` · 직접 등록 ${r.manualCount}문항 보존` : ""
-                  }
-                </div>
-                <div class="past-round-stats">
-                  ${
-                    isActiveRound
-                      ? `<span class="past-stat-pill progress">진행 중 ${activeAnswered} / ${r.requiredCount}</span>`
-                      : ""
-                  }
-                  ${
-                    rec
-                      ? `<span class="past-stat-pill grade">최고 ${rec.best_score}점${rec.best_grade ? ` · ${escapeHtml(rec.best_grade)}` : ""}</span>
-                         <span class="past-stat-pill">최근 ${rec.latest_score}점 · ${rec.attempt_count}회 응시</span>`
-                      : `<span class="past-stat-pill">미응시</span>`
-                  }
-                </div>
-                ${
-                  !r.canStartOfficialExam && r.blockReason
-                    ? `<div class="banner warn" style="margin-bottom:8px;font-size:0.78rem;">${escapeHtml(r.blockReason)}</div>`
-                    : ""
-                }
-                <div class="past-round-actions">
-                  ${
-                    isActiveRound
-                      ? `<button class="btn btn-primary btn-sm" type="button" data-resume-past-round="${r.examRound}" ${locked ? "disabled" : ""}>이어서 풀기</button>`
-                      : ""
-                  }
-                  ${
-                    r.canStartOfficialExam
-                      ? `<button class="btn ${isActiveRound ? "btn-secondary" : "btn-primary"} btn-sm" type="button" data-start-official-round="${r.examRound}" ${locked ? "disabled" : ""}>${rec ? "다시 풀기" : "실전 시험 풀기"}</button>`
-                      : r.practiceQuestions.length > 0
-                      ? `<button class="btn btn-secondary btn-sm" type="button" data-solve-round="${r.examRound}" ${locked ? "disabled" : ""}>개별 연습 (${r.practiceQuestions.length}문항)</button>`
-                      : ""
-                  }
-                  ${
-                    wrongIds.length > 0
-                      ? `<button class="btn btn-secondary btn-sm" type="button" data-retry-round-wrong="${r.examRound}" ${locked ? "disabled" : ""}>회차 오답 다시 풀기 (${wrongIds.length})</button>`
-                      : ""
-                  }
-                </div>
-              </div>
+              <button
+                class="past-round-pill ${isSelected ? "active" : ""} ${statusClass}"
+                type="button"
+                data-select-past-round="${r.examRound}"
+                aria-pressed="${isSelected ? "true" : "false"}"
+              >
+                <span class="past-round-pill-num">제${r.examRound}회</span>
+                <span class="past-round-pill-sub">${escapeHtml(statusText)}</span>
+              </button>
             `;
           })
           .join("")}
+      </div>
+      <div id="past-round-detail-slot" class="past-round-detail-slot">
+        ${renderSelectedPastRoundCardHtml(validActivePastRound)}
       </div>
     `
     : `<p class="helper-text" style="margin:6px 0 10px;">설치된 공식 기출 회차가 아직 없습니다. 설정에서 공식 기출 팩을 불러오거나 아래 버튼으로 직접 등록할 수 있습니다.</p>`;
@@ -3315,69 +3357,92 @@ function renderQuizHubView() {
     openPastExamModal(certId, null);
   });
 
-  for (const btn of els.main.querySelectorAll("[data-resume-past-round]")) {
-    btn.addEventListener("click", () => {
-      resumeActiveQuizFromLatest().catch(() => {});
-    });
-  }
-
-  for (const btn of els.main.querySelectorAll("[data-start-official-round]")) {
-    btn.addEventListener("click", () => {
-      const rNum = Number(btn.dataset.startOfficialRound);
-      const rObj = officialPastCatalog.find((r) => r.examRound === rNum);
-      if (!rObj || !rObj.canStartOfficialExam) {
-        showToast(rObj?.blockReason || "완전한 공식 기출 회차만 실전 시험으로 시작할 수 있습니다.");
-        return;
-      }
-      startSession(
-        rObj.officialQuestions.map((q) => q.id),
-        `제${rNum}회 공식 기출`,
-        {
-          examId: certId,
-          quizMode: "past_exam",
-          examRound: rNum,
-          examDate: rObj.examDate,
-          attemptId: createSessionId(),
-          pointMap: rObj.pointMap,
-          totalPoints: rObj.totalPoints,
-          shortLabel: `제${rNum}회 공식 기출`,
-        }
-      );
-    });
-  }
-
-  for (const btn of els.main.querySelectorAll("[data-retry-round-wrong]")) {
-    btn.addEventListener("click", () => {
-      const rNum = Number(btn.dataset.retryRoundWrong);
-      const rObj = officialPastCatalog.find((r) => r.examRound === rNum);
-      const roundOfficialIdSet = new Set((rObj?.officialQuestions || []).map((q) => q.id));
-      const wrongIds = (rObj?.record?.latest_wrong_question_ids || []).filter((id) =>
-        roundOfficialIdSet.has(id)
-      );
-      if (wrongIds.length === 0) {
-        showToast("다시 풀 수 있는 회차 오답 문항이 없습니다.");
-        return;
-      }
-      startSession(wrongIds, `제${rNum}회 오답 다시 풀기`, {
-        examId: certId,
-        quizMode: "instant",
-        shortLabel: `제${rNum}회 오답`,
+  const bindPastRoundDetailActions = (container) => {
+    if (!container) return;
+    for (const btn of container.querySelectorAll("[data-resume-past-round]")) {
+      btn.addEventListener("click", () => {
+        resumeActiveQuizFromLatest().catch(() => {});
       });
-    });
-  }
+    }
 
-  for (const btn of els.main.querySelectorAll("[data-solve-round]")) {
+    for (const btn of container.querySelectorAll("[data-start-official-round]")) {
+      btn.addEventListener("click", () => {
+        const rNum = Number(btn.dataset.startOfficialRound);
+        const rObj = officialPastCatalog.find((r) => r.examRound === rNum);
+        if (!rObj || !rObj.canStartOfficialExam) {
+          showToast(rObj?.blockReason || "완전한 공식 기출 회차만 실전 시험으로 시작할 수 있습니다.");
+          return;
+        }
+        startSession(
+          rObj.officialQuestions.map((q) => q.id),
+          `제${rNum}회 공식 기출`,
+          {
+            examId: certId,
+            quizMode: "past_exam",
+            examRound: rNum,
+            examDate: rObj.examDate,
+            attemptId: createSessionId(),
+            pointMap: rObj.pointMap,
+            totalPoints: rObj.totalPoints,
+            shortLabel: `제${rNum}회 공식 기출`,
+          }
+        );
+      });
+    }
+
+    for (const btn of container.querySelectorAll("[data-retry-round-wrong]")) {
+      btn.addEventListener("click", () => {
+        const rNum = Number(btn.dataset.retryRoundWrong);
+        const rObj = officialPastCatalog.find((r) => r.examRound === rNum);
+        const roundOfficialIdSet = new Set((rObj?.officialQuestions || []).map((q) => q.id));
+        const wrongIds = (rObj?.record?.latest_wrong_question_ids || []).filter((id) =>
+          roundOfficialIdSet.has(id)
+        );
+        if (wrongIds.length === 0) {
+          showToast("다시 풀 수 있는 회차 오답 문항이 없습니다.");
+          return;
+        }
+        startSession(wrongIds, `제${rNum}회 오답 다시 풀기`, {
+          examId: certId,
+          quizMode: "instant",
+          shortLabel: `제${rNum}회 오답`,
+        });
+      });
+    }
+
+    for (const btn of container.querySelectorAll("[data-solve-round]")) {
+      btn.addEventListener("click", () => {
+        const rNum = Number(btn.dataset.solveRound);
+        const rObj = officialPastCatalog.find((r) => r.examRound === rNum);
+        const fallback = pastRounds.find((r) => r.examRound === rNum);
+        const list = rObj?.practiceQuestions?.length ? rObj.practiceQuestions : fallback?.eligible || [];
+        if (list.length === 0) return;
+        startSession(
+          list.map((q) => q.id),
+          `제${rNum}회 기출 연습`,
+          { examId: certId, quizMode: "instant", shortLabel: `제${rNum}회 기출` }
+        );
+      });
+    }
+  };
+
+  bindPastRoundDetailActions(document.getElementById("past-round-detail-slot"));
+
+  for (const btn of els.main.querySelectorAll("[data-select-past-round]")) {
     btn.addEventListener("click", () => {
-      const rNum = Number(btn.dataset.solveRound);
-      const rObj = officialPastCatalog.find((r) => r.examRound === rNum);
-      const fallback = pastRounds.find((r) => r.examRound === rNum);
-      const list = rObj?.practiceQuestions?.length ? rObj.practiceQuestions : fallback?.eligible || [];
-      if (list.length === 0) return;
-      startSession(
-        list.map((q) => q.id),
-        `제${rNum}회 기출 연습`,
-        { examId: certId, quizMode: "instant", shortLabel: `제${rNum}회 기출` }
-      );
+      // In-place DOM update: select/toggle past round without full render or scroll jump (v1.7.5)
+      const rNum = Number(btn.dataset.selectPastRound);
+      state.quizForm.activePastRound = state.quizForm.activePastRound === rNum ? null : rNum;
+      for (const pbtn of els.main.querySelectorAll("[data-select-past-round]")) {
+        const isSel = Number(pbtn.dataset.selectPastRound) === state.quizForm.activePastRound;
+        pbtn.classList.toggle("active", isSel);
+        pbtn.setAttribute("aria-pressed", isSel ? "true" : "false");
+      }
+      const slot = document.getElementById("past-round-detail-slot");
+      if (slot) {
+        slot.innerHTML = renderSelectedPastRoundCardHtml(state.quizForm.activePastRound);
+        bindPastRoundDetailActions(slot);
+      }
     });
   }
 
